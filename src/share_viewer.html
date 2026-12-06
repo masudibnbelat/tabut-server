@@ -4,7 +4,15 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Tabut — Live Share</title>
-<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<!-- v1.2.2 — SDK PINNED to 2.15.16 (was floating `@2`): the
+     floating tag served livekit-client 2.26.2 while the app runs
+     Dart livekit_client 2.15.0 — 11 minor versions apart, and
+     2.26.x reworked connect/E2EE-worker behaviour. The viewer
+     hung at "livekit: connecting…" from every client (PC Chrome,
+     PC Firefox, a friend's phone) while the phone joined fine.
+     Pin to the 2.15 generation that matches the app; never float
+     a viewer SDK again. -->
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.15.16/dist/livekit-client.umd.min.js"></script>
 <style>
   /* v0.6.7 LAYOUT CORRECTION — v0.6.6 went too far the other
      way: object-fit: cover at 100% x 100% stretched/cropped a
