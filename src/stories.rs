@@ -692,9 +692,58 @@ pub async fn get_story_media(
     let bytes = std::fs::read(state.media_dir.join(&media_path))
         .map_err(|_| ApiError::not_found("story media file is gone"))?;
     let content_type = if kind == "video" { "video/mp4" } else { "image/jpeg" };
+    // Range support (v1.1.8): the app's story downloader resumes from
+    // a kept partial file (`Range: bytes=N-`) after a timeout, so a
+    // 2-5 MB video on ~3 KB/s mobile data can finish across several
+    // 180 s attempts instead of restarting from 0 forever. Before
+    // this the handler ignored Range and always answered 200 with
+    // the whole file, so the client's resume code fell back to a
+    // full restart on every attempt. Only the single-range form
+    // the app sends (`bytes=N-`, or `bytes=N-M`) is honoured;
+    // anything else gets the full 200 or a 416, both of which
+    // the client already handles (restart from 0).
+    let total = bytes.len() as u64;
+    if let Some(range) = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("bytes="))
+    {
+        let mut parts = range.splitn(2, '-');
+        let start: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+        let end: u64 = parts
+            .next()
+            .and_then(|s| if s.is_empty() { None } else { s.parse().ok() })
+            .unwrap_or(total.saturating_sub(1));
+        if start < total && end < total && start <= end {
+            let slice = bytes[start as usize..=end as usize].to_vec();
+            let len = slice.len() as u64;
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
+                .header(header::CONTENT_LENGTH, len)
+                .body(Body::from(slice))
+                .map_err(|e| ApiError::internal(format!("cannot build response: {e}")));
+        }
+        if start >= total {
+            // Unsatisfiable: the client's partial file is longer
+            // than the story file — it drops the part and retries
+            // from 0 on the 416.
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .body(Body::empty())
+                .map_err(|e| ApiError::internal(format!("cannot build response: {e}")));
+        }
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
         .body(Body::from(bytes))
         .map_err(|e| ApiError::internal(format!("cannot build response: {e}")))
 }

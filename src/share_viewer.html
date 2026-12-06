@@ -229,6 +229,11 @@
       <div class="spin" id="spinner"></div>
       <div class="big" id="centerTitle">Connecting…</div>
       <div class="small" id="centerText">Joining the live share.</div>
+      <!-- v1.1.9 — DIAGNOSTICS: one live status line naming the
+           hop (info / token / LiveKit / people / tracks), so a
+           screenshot of this page settles which side failed
+           instead of hiding behind "Waiting for the sharer…". -->
+      <div class="small" id="diagLine" style="font-family:monospace;font-size:12px;word-break:break-all;max-width:520px;"></div>
     </div>
   </div>
   <!-- v1.0.6 — MIC FIX: tap-to-listen for every kind (see CSS). -->
@@ -359,6 +364,28 @@
   // credential). No signalling socket any more: LiveKit handles
   // connect + reconnect internally.
   var lkRoom = null, hostUsername = "";
+  // v1.1.9 — DIAGNOSTICS (see the #diagLine element): the page
+  // used to show only "Waiting for the sharer…" while the real
+  // failure (bad link, token refused, LiveKit unreachable,
+  // empty room) stayed invisible. updateDiag() writes the live
+  // hop state into that line and console.log, so one screenshot
+  // names the failing hop.
+  var diag = { info: "…", token: "…", livekit: "…", room: "", people: 0, tracks: "none", end: "" };
+  var diagLine = document.getElementById("diagLine");
+  function updateDiag() {
+    if (!diagLine) return;
+    var s = "info: " + diag.info + " · token: " + diag.token +
+      " · livekit: " + diag.livekit + " · people: " + diag.people +
+      " · tracks: " + diag.tracks;
+    if (diag.room) s += " · room: " + diag.room;
+    if (diag.end) s += " · end: " + diag.end;
+    diagLine.textContent = s;
+    try { console.log("[tabut-share] " + s); } catch (e) {}
+  }
+  function refreshPeople() {
+    try { diag.people = lkRoom ? lkRoom.remoteParticipants.size : 0; } catch (e) {}
+    updateDiag();
+  }
   var trackSeen = false, ended = false, watchTimer = null;
   var reconnectTimer = null, reconnectAttempts = 0;
   var audioCtx = null, analyser = null, meterRaf = null, meterStarted = false;
@@ -460,6 +487,7 @@
   function showEnded(title, text) {
     if (ended) return;
     ended = true;
+    diag.end = title; updateDiag();
     if (watchTimer) clearTimeout(watchTimer);
     if (reconnectTimer) clearTimeout(reconnectTimer);
     // v1.1.2: leave the LiveKit room (disconnect stops our
@@ -521,6 +549,8 @@
 
   function onTrackSubscribed(track, publication, participant) {
     if (ended) return;
+    diag.tracks = (diag.tracks === "none" ? "" : diag.tracks + "+") + track.kind;
+    refreshPeople();
     if (track.kind === LivekitClient.Track.Kind.Video) {
       trackSeen = true;
       if (watchTimer) clearTimeout(watchTimer);
@@ -594,18 +624,25 @@
     }
     if (watchTimer) clearTimeout(watchTimer);
     watchTimer = setTimeout(function () {
-      if (!trackSeen) showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
+      if (!trackSeen) {
+        diag.end = "no track in 30s"; updateDiag();
+        showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
+      }
     }, 30000);
     // Token first: the server checks the link password and mints
     // a short-lived LiveKit token (no login — the password in the
     // link is the only credential, same as /share/info above).
     var tok;
+    diag.token = "fetching…"; updateDiag();
     try {
       var r = await fetch("/livekit/web-token?room=" + encodeURIComponent(room) +
         "&p=" + encodeURIComponent(pwd));
-      if (!r.ok) throw new Error("token");
+      if (!r.ok) throw new Error("token HTTP " + r.status);
       tok = await r.json();
+      diag.token = "ok"; updateDiag();
     } catch (e) {
+      diag.token = "failed (" + (e && e.message ? e.message : "error") + ")";
+      updateDiag();
       showEnded("Could not join the share.", "The link may have ended.");
       return;
     }
@@ -616,11 +653,21 @@
     var keyProvider;
     try {
       keyProvider = new LivekitClient.ExternalE2EEKeyProvider();
-      if (typeof keyProvider.setSharedKey === "function") {
-        await keyProvider.setSharedKey(pwd);
-      } else {
-        await keyProvider.setKey(pwd);
-      }
+      // v1.2.0 — E2EE KEY FIX (proven from livekit-client's own
+      // source, not guessed): setKey(string) derives the key
+      // with PBKDF2 (100k iterations), but the Flutter app's
+      // E2EEOptions.sharedKey passes the password's raw bytes
+      // to the native key provider, which ratchets them with
+      // HKDF — a DIFFERENT key from the same password. The
+      // viewer joined the room (signalling worked — the host
+      // saw "@web-… is watching") but could never decrypt a
+      // frame, so no track ever appeared and the page waited on
+      // "Waiting for the sharer…" forever. Passing the password
+      // as raw bytes selects the HKDF path — the same derivation
+      // the app uses — so the keys match and the media
+      // decrypts. (Share passwords are ASCII, so these UTF-8
+      // bytes are byte-for-byte the app's UTF-16 code units.)
+      await keyProvider.setKey(new TextEncoder().encode(pwd).buffer);
     } catch (e) {
       showEnded("Could not start encryption.", "Try a newer browser.");
       return;
@@ -633,19 +680,30 @@
     lkRoom = roomObj;
     roomObj.on(LivekitClient.RoomEvent.TrackSubscribed, onTrackSubscribed);
     roomObj.on(LivekitClient.RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+    roomObj.on(LivekitClient.RoomEvent.ParticipantConnected, function (p) {
+      refreshPeople();
+    });
     roomObj.on(LivekitClient.RoomEvent.ParticipantDisconnected, function (p) {
+      refreshPeople();
       if (p.identity === hostUsername) {
         showEnded("Share ended.", "The sharer stopped sharing.");
       }
     });
-    roomObj.on(LivekitClient.RoomEvent.Reconnecting, showReconnecting);
-    roomObj.on(LivekitClient.RoomEvent.Reconnected, hideReconnecting);
+    roomObj.on(LivekitClient.RoomEvent.Reconnecting, function () {
+      diag.livekit = "reconnecting"; updateDiag(); showReconnecting();
+    });
+    roomObj.on(LivekitClient.RoomEvent.Reconnected, function () {
+      diag.livekit = "connected"; updateDiag(); hideReconnecting();
+    });
     roomObj.on(LivekitClient.RoomEvent.Disconnected, function () {
+      diag.livekit = "disconnected"; updateDiag();
       if (!ended) scheduleRejoin();
     });
+    diag.livekit = "connecting…"; updateDiag();
     try {
       await roomObj.connect(tok.url, tok.token);
       reconnectAttempts = 0;
+      diag.livekit = "connected"; diag.room = tok.room || ""; refreshPeople();
       // The host may already be publishing (joined late): attach
       // tracks that are already in the room — the SDK also fires
       // TrackSubscribed for them, but the sweep covers the race
@@ -659,6 +717,8 @@
         });
       });
     } catch (e) {
+      diag.livekit = "connect failed (" + (e && e.message ? e.message : "error") + ")";
+      updateDiag();
       if (!ended) scheduleRejoin();
     }
   }
@@ -676,6 +736,7 @@
       return r.json();
     })
     .then(function (info) {
+      diag.info = "ok (" + (info.kind || "?") + ")"; updateDiag();
       // v0.6.16: "microphone" is audio-only — label, footer and
       // fullscreen button follow it. v0.6.18: screen/camera carry
       // a mic track too (off by default), so the header mute
@@ -702,6 +763,7 @@
       if (!isMic) viewerBar.style.display = "flex";
     })
     .catch(function () {
+      diag.info = "failed"; diag.end = "invalid link"; updateDiag();
       showEnded("This share link is invalid or has ended.",
         "The sharer may have stopped sharing. Ask them for a fresh link.");
     });
