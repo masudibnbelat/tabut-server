@@ -527,6 +527,19 @@
     else showVideo();
   }
 
+  // v1.2.1 — arm the "no track" timer only once connected (see
+  // connect()): while the viewer is still joining, a slow link
+  // must never be mistaken for an offline sharer.
+  function armWatchTimer() {
+    if (watchTimer) clearTimeout(watchTimer);
+    watchTimer = setTimeout(function () {
+      if (!trackSeen) {
+        diag.end = "no track in 30s"; updateDiag();
+        showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
+      }
+    }, 30000);
+  }
+
   // v1.0.7 — AUTO-RECONNECT: full re-join (fresh token + fresh
   // room) when LiveKit's own reconnect gives up. Backoff 1.5 s,
   // 3 s, 6 s, 10 s, … capped at ~12 attempts; a real end (host
@@ -622,13 +635,13 @@
     if (reconnectAttempts === 0) {
       showState("Waiting for the sharer…", "The share starts as soon as they are live.", true);
     }
+    // v1.2.1 — the 30 s "sharer is offline" timer used to be
+    // armed BEFORE connecting: on a slow link the viewer sat on
+    // "livekit: connecting…" past 30 s and the page gave up with
+    // the WRONG message while the host was live. The timer now
+    // arms only AFTER a successful connect (armWatchTimer) —
+    // "connected but no track in 30 s" is the true offline case.
     if (watchTimer) clearTimeout(watchTimer);
-    watchTimer = setTimeout(function () {
-      if (!trackSeen) {
-        diag.end = "no track in 30s"; updateDiag();
-        showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
-      }
-    }, 30000);
     // Token first: the server checks the link password and mints
     // a short-lived LiveKit token (no login — the password in the
     // link is the only credential, same as /share/info above).
@@ -700,10 +713,30 @@
       if (!ended) scheduleRejoin();
     });
     diag.livekit = "connecting…"; updateDiag();
+    // v1.2.1 — CONNECT TIMEOUT (user's screenshots 2026-12-06
+    // 12:20-12:21: "livekit: connecting… · people: 0" for 13-16 s
+    // and counting, while the phone had published 13 s earlier):
+    // room.connect() has no timeout of its own — on a slow link
+    // the WebSocket handshake can sit in CONNECTING forever, the
+    // promise never settles, and the viewer never joins (this is
+    // NOT the E2EE/decrypt failure — that only matters after a
+    // join). After 15 s without a settle, drop this attempt and
+    // let the rejoin loop try again with backoff; a later attempt
+    // usually gets through once the link frees up.
+    var connectTimedOut = false;
+    var connectTimer = setTimeout(function () {
+      connectTimedOut = true;
+      diag.livekit = "connect timeout (15s)"; updateDiag();
+      try { roomObj.disconnect(); } catch (e) {}
+      if (!ended) scheduleRejoin();
+    }, 15000);
     try {
       await roomObj.connect(tok.url, tok.token);
+      clearTimeout(connectTimer);
+      if (connectTimedOut || ended) return;
       reconnectAttempts = 0;
       diag.livekit = "connected"; diag.room = tok.room || ""; refreshPeople();
+      armWatchTimer();
       // The host may already be publishing (joined late): attach
       // tracks that are already in the room — the SDK also fires
       // TrackSubscribed for them, but the sweep covers the race
@@ -717,6 +750,8 @@
         });
       });
     } catch (e) {
+      clearTimeout(connectTimer);
+      if (connectTimedOut) return; // the timer already rejoin-scheduled
       diag.livekit = "connect failed (" + (e && e.message ? e.message : "error") + ")";
       updateDiag();
       if (!ended) scheduleRejoin();
