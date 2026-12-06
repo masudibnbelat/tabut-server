@@ -338,161 +338,161 @@
               showTapListen();
             });
           }
-            // play() can resolve while the element is still paused
+          // play() can resolve while the element is still paused
           // (disabled/muted track): re-check after the browser
           // settles, and show the button then.
           if (audioPlayCheckTimer) clearTimeout(audioPlayCheckTimer);
           audioPlayCheckTimer = setTimeout(checkAudioPlaying, 600);
         }
-          tapListen.addEventListener("click", function () { tryPlayAudio(); });
-          document.addEventListener("pointerdown", function onPageTap() {
+        tapListen.addEventListener("click", function () { tryPlayAudio(); });
+        document.addEventListener("pointerdown", function onPageTap() {
           tryPlayAudio();
           // Stay subscribed until audio is actually playing — the
           // first tap may arrive before any audio track exists.
           if (audio.srcObject && !audio.paused) {
-          document.removeEventListener("pointerdown", onPageTap);
-        }
+            document.removeEventListener("pointerdown", onPageTap);
+          }
         });
-          // Returning to a backgrounded tab re-pauses audio in some
-          // browsers — retry the play on visibility.
-          document.addEventListener("visibilitychange", function () {
+        // Returning to a backgrounded tab re-pauses audio in some
+        // browsers — retry the play on visibility.
+        document.addEventListener("visibilitychange", function () {
           if (!document.hidden) tryPlayAudio();
         });
 
-          // v1.1.2 — LIVEKIT ENGINE: the share rides LiveKit Cloud (an
-          // SFU) now, not peer-to-peer WebRTC. The app host publishes to
-          // a LiveKit room; this page joins the same room as a viewer.
-          // E2EE is ON: the shared key is the link password itself
-          // (ExternalE2EEKeyProvider.setSharedKey), so even LiveKit
-          // cannot decrypt the media. The LiveKit JS client loads from
-          // the jsdelivr CDN (script tag in <head>); without it the page
-          // cannot play and says so plainly. The token comes from
-          // GET /livekit/web-token (password in the query, same as
-          // /share/info — no login needed, the password is the only
-          // credential). No signalling socket any more: LiveKit handles
-          // connect + reconnect internally.
-          var lkRoom = null, hostUsername = "";
-          // v1.1.9 — DIAGNOSTICS (see the #diagLine element): the page
-          // used to show only "Waiting for the sharer…" while the real
-          // failure (bad link, token refused, LiveKit unreachable,
-          // empty room) stayed invisible. updateDiag() writes the live
-          // hop state into that line and console.log, so one screenshot
-          // names the failing hop.
-          var diag = { info: "…", token: "…", livekit: "…", room: "", people: 0, tracks: "none", end: "" };
-          var diagLine = document.getElementById("diagLine");
-          function updateDiag() {
+        // v1.1.2 — LIVEKIT ENGINE: the share rides LiveKit Cloud (an
+        // SFU) now, not peer-to-peer WebRTC. The app host publishes to
+        // a LiveKit room; this page joins the same room as a viewer.
+        // E2EE is ON: the shared key is the link password itself
+        // (ExternalE2EEKeyProvider.setSharedKey), so even LiveKit
+        // cannot decrypt the media. The LiveKit JS client loads from
+        // the jsdelivr CDN (script tag in <head>); without it the page
+        // cannot play and says so plainly. The token comes from
+        // GET /livekit/web-token (password in the query, same as
+        // /share/info — no login needed, the password is the only
+        // credential). No signalling socket any more: LiveKit handles
+        // connect + reconnect internally.
+        var lkRoom = null, hostUsername = "";
+        // v1.1.9 — DIAGNOSTICS (see the #diagLine element): the page
+        // used to show only "Waiting for the sharer…" while the real
+        // failure (bad link, token refused, LiveKit unreachable,
+        // empty room) stayed invisible. updateDiag() writes the live
+        // hop state into that line and console.log, so one screenshot
+        // names the failing hop.
+        var diag = { info: "…", token: "…", livekit: "…", room: "", people: 0, tracks: "none", end: "" };
+        var diagLine = document.getElementById("diagLine");
+        function updateDiag() {
           if (!diagLine) return;
           var s = "info: " + diag.info + " · token: " + diag.token +
-          " · livekit: " + diag.livekit + " · people: " + diag.people +
-          " · tracks: " + diag.tracks;
+            " · livekit: " + diag.livekit + " · people: " + diag.people +
+            " · tracks: " + diag.tracks;
           if (diag.room) s += " · room: " + diag.room;
           if (diag.end) s += " · end: " + diag.end;
           diagLine.textContent = s;
           try { console.log("[tabut-share] " + s); } catch (e) {}
         }
-          function refreshPeople() {
+        function refreshPeople() {
           try { diag.people = lkRoom ? lkRoom.remoteParticipants.size : 0; } catch (e) {}
           updateDiag();
         }
-          var trackSeen = false, ended = false, watchTimer = null;
-          var reconnectTimer = null, reconnectAttempts = 0;
-          var audioCtx = null, analyser = null, meterRaf = null, meterStarted = false;
-          var meterBars = [];
-          var localCamPub = null;
-          var camOn = false, micOn = false;
+        var trackSeen = false, ended = false, watchTimer = null;
+        var reconnectTimer = null, reconnectAttempts = 0;
+        var audioCtx = null, analyser = null, meterRaf = null, meterStarted = false;
+        var meterBars = [];
+        var localCamPub = null;
+        var camOn = false, micOn = false;
 
-          // v0.6.16: level-meter bars (24). Built once; the AnalyserNode
-          // drives their heights when available, otherwise they stay flat
-          // and the pulsing rings are the whole "listening" UI.
-          (function buildMeter() {
+        // v0.6.16: level-meter bars (24). Built once; the AnalyserNode
+        // drives their heights when available, otherwise they stay flat
+        // and the pulsing rings are the whole "listening" UI.
+        (function buildMeter() {
           for (var i = 0; i < 24; i++) {
-          var bar = document.createElement("i");
-          meter.appendChild(bar);
-          meterBars.push(bar);
-        }
+            var bar = document.createElement("i");
+            meter.appendChild(bar);
+            meterBars.push(bar);
+          }
         })();
 
-          function startMeter() {
+        function startMeter() {
           if (meterStarted) return;
           meterStarted = true;
           try {
-          var AC = window.AudioContext || window.webkitAudioContext;
-          if (!AC) return; // no Web Audio — static fallback (rings pulse)
-          audioCtx = new AC();
-          var src = audioCtx.createMediaElementSource(audio);
-          analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 64;
-          src.connect(analyser);
-          analyser.connect(audioCtx.destination);
-          var data = new Uint8Array(analyser.frequencyBinCount);
-          var tick = function () {
-          if (ended || !analyser) return;
-          analyser.getByteFrequencyData(data);
-          for (var j = 0; j < meterBars.length; j++) {
-          var v = data[Math.floor(j * data.length / meterBars.length)] || 0;
-          meterBars[j].style.height = (4 + (v / 255) * 32) + "px";
+            var AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return; // no Web Audio — static fallback (rings pulse)
+            audioCtx = new AC();
+            var src = audioCtx.createMediaElementSource(audio);
+            analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 64;
+            src.connect(analyser);
+            analyser.connect(audioCtx.destination);
+            var data = new Uint8Array(analyser.frequencyBinCount);
+            var tick = function () {
+              if (ended || !analyser) return;
+              analyser.getByteFrequencyData(data);
+              for (var j = 0; j < meterBars.length; j++) {
+                var v = data[Math.floor(j * data.length / meterBars.length)] || 0;
+                meterBars[j].style.height = (4 + (v / 255) * 32) + "px";
+              }
+              meterRaf = requestAnimationFrame(tick);
+            };
+            tick();
+          } catch (e) {
+            // Analyser unavailable — the pulsing rings are the fallback.
+          }
         }
-          meterRaf = requestAnimationFrame(tick);
-        };
-          tick();
-        } catch (e) {
-          // Analyser unavailable — the pulsing rings are the fallback.
-        }
-        }
-          function stopMeter() {
+        function stopMeter() {
           if (meterRaf) cancelAnimationFrame(meterRaf);
           meterRaf = null;
           if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
           analyser = null;
         }
 
-          // Browsers may block audible autoplay until a tap: the button
-          // only appears when play() is actually rejected.
-          listenBtn.addEventListener("click", function () {
+        // Browsers may block audible autoplay until a tap: the button
+        // only appears when play() is actually rejected.
+        listenBtn.addEventListener("click", function () {
           if (audioCtx && audioCtx.resume) audioCtx.resume().catch(function () {});
           listenBtn.classList.remove("on");
           tryPlayAudio();
         });
 
-          // Fullscreen (v0.6.7): the button AND double-tap on the video.
-          // Fullscreen only hides the browser chrome — the video keeps
-          // the same contain rule (phone-sized frame, centred, whole
-          // frame visible), it is NOT stretched to fill a wide screen.
-          function toggleFullscreen() {
+        // Fullscreen (v0.6.7): the button AND double-tap on the video.
+        // Fullscreen only hides the browser chrome — the video keeps
+        // the same contain rule (phone-sized frame, centred, whole
+        // frame visible), it is NOT stretched to fill a wide screen.
+        function toggleFullscreen() {
           try {
-          if (document.fullscreenElement) {
-          document.exitFullscreen().catch(function () {});
-        } else {
-          document.documentElement.requestFullscreen().catch(function () {});
+            if (document.fullscreenElement) {
+              document.exitFullscreen().catch(function () {});
+            } else {
+              document.documentElement.requestFullscreen().catch(function () {});
+            }
+          } catch (e) {}
         }
-        } catch (e) {}
-        }
-          fsBtn.addEventListener("click", toggleFullscreen);
-          video.addEventListener("dblclick", toggleFullscreen);
-          document.addEventListener("fullscreenchange", function () {
+        fsBtn.addEventListener("click", toggleFullscreen);
+        video.addEventListener("dblclick", toggleFullscreen);
+        document.addEventListener("fullscreenchange", function () {
           fsBtn.textContent = document.fullscreenElement ? "⛶ Exit fullscreen" : "⛶ Fullscreen";
         });
 
-          function showState(title, text, spin) {
+        function showState(title, text, spin) {
           center.style.display = "flex";
           centerTitle.textContent = title;
           centerText.textContent = text || "";
           spinner.style.display = spin ? "block" : "none";
           liveBadge.classList.remove("on");
         }
-          function showVideo() {
+        function showVideo() {
           center.style.display = "none";
           liveBadge.classList.add("on");
         }
-          // v0.6.16: microphone sessions show the listening panel, not video.
-          function showAudio() {
+        // v0.6.16: microphone sessions show the listening panel, not video.
+        function showAudio() {
           center.style.display = "none";
           liveBadge.classList.add("on");
           video.style.display = "none";
           micStage.classList.add("on");
           startMeter();
         }
-          function showEnded(title, text) {
+        function showEnded(title, text) {
           if (ended) return;
           ended = true;
           diag.end = title; updateDiag();
@@ -519,327 +519,336 @@
           center.appendChild(btn);
         }
 
-          // v1.0.7 — AUTO-RECONNECT: "Reconnecting…" state (spinner +
-          // text, NOT the end state) while LiveKit reconnects or the
-          // page re-joins. The stream resuming (showVideo/showAudio)
-          // hides it again.
-          function showReconnecting() {
+        // v1.0.7 — AUTO-RECONNECT: "Reconnecting…" state (spinner +
+        // text, NOT the end state) while LiveKit reconnects or the
+        // page re-joins. The stream resuming (showVideo/showAudio)
+        // hides it again.
+        function showReconnecting() {
           if (ended) return;
           showState("Reconnecting…", "Your network changed — the share will resume when it comes back.", true);
           hideTapListen();
         }
-          function hideReconnecting() {
+        function hideReconnecting() {
           if (ended) return;
           if (!trackSeen) return;
           if (isMic) showAudio();
           else showVideo();
         }
 
-          // v1.2.1 — arm the "no track" timer only once connected (see
-          // connect()): while the viewer is still joining, a slow link
-          // must never be mistaken for an offline sharer.
-          function armWatchTimer() {
+        // v1.2.1 — arm the "no track" timer only once connected (see
+        // connect()): while the viewer is still joining, a slow link
+        // must never be mistaken for an offline sharer.
+        function armWatchTimer() {
           if (watchTimer) clearTimeout(watchTimer);
           watchTimer = setTimeout(function () {
-          if (!trackSeen) {
-          diag.end = "no track in 30s"; updateDiag();
-          showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
-        }
-        }, 30000);
+            if (!trackSeen) {
+              diag.end = "no track in 30s"; updateDiag();
+              showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
+            }
+          }, 30000);
         }
 
-          // v1.0.7 — AUTO-RECONNECT: full re-join (fresh token + fresh
-          // room) when LiveKit's own reconnect gives up. Backoff 1.5 s,
-          // 3 s, 6 s, 10 s, … capped at ~12 attempts; a real end (host
-          // stopped / link invalid) stops the loop — showEnded already
-          // fired on those paths.
-          function scheduleRejoin() {
+        // v1.0.7 — AUTO-RECONNECT: full re-join (fresh token + fresh
+        // room) when LiveKit's own reconnect gives up. Backoff 1.5 s,
+        // 3 s, 6 s, 10 s, … capped at ~12 attempts; a real end (host
+        // stopped / link invalid) stops the loop — showEnded already
+        // fired on those paths.
+        function scheduleRejoin() {
           if (ended) return;
           if (reconnectAttempts >= 12) {
-          showEnded("Share ended.", "The connection could not be restored. Try the link again.");
-          return;
-        }
+            showEnded("Share ended.", "The connection could not be restored. Try the link again.");
+            return;
+          }
           var delay = Math.min(1500 * Math.pow(2, reconnectAttempts), 10000);
           reconnectAttempts++;
           showReconnecting();
           reconnectTimer = setTimeout(function () {
-          if (ended) return;
-          connect();
-        }, delay);
+            if (ended) return;
+            connect();
+          }, delay);
         }
 
-          function onTrackSubscribed(track, publication, participant) {
+        function onTrackSubscribed(track, publication, participant) {
           if (ended) return;
           diag.tracks = (diag.tracks === "none" ? "" : diag.tracks + "+") + track.kind;
           refreshPeople();
           if (track.kind === LivekitClient.Track.Kind.Video) {
-          trackSeen = true;
-          if (watchTimer) clearTimeout(watchTimer);
-          track.attach(video);
-          video.play().catch(function () {});
-          showVideo();
-        } else if (track.kind === LivekitClient.Track.Kind.Audio) {
-          trackSeen = true;
-          if (watchTimer) clearTimeout(watchTimer);
-          track.attach(audio);
-          // v0.6.18: an audio track goes to the <audio> element
-          // only — the listening panel is for microphone sessions
-          // alone, or a mic track arriving mid-share would hide the
-          // video. Video behaviour is unchanged.
-          if (isMic) showAudio();
-          // v1.0.6: tryPlayAudio shows the tap-to-listen button
-          // for every kind when the browser blocks autoplay.
-          tryPlayAudio();
-        }
-        }
-          function onTrackUnsubscribed(track) {
-          try { track.detach(); } catch (e) {}
-        }
+            trackSeen = true;
+            if (watchTimer) clearTimeout(watchTimer);
+            track.attach(video);
+            video.play().catch(function () {});
+            showVideo();
+          } else if (track.kind === LivekitClient.Track.Kind.Audio) {
+                     trackSeen = true;
+                     if (watchTimer) clearTimeout(watchTimer);
+                     track.attach(audio);
+                     // v0.6.18: an audio track goes to the <audio> element
+                     // only — the listening panel is for microphone sessions
+                     // alone, or a mic track arriving mid-share would hide the
+                     // video. Video behaviour is unchanged.
+                     if (isMic) showAudio();
+                     // v1.0.6: tryPlayAudio shows the tap-to-listen button
+                     // for every kind when the browser blocks autoplay.
+                     tryPlayAudio();
+                     }
+                     }
+                     function onTrackUnsubscribed(track) {
+                     try { track.detach(); } catch (e) {}
+                     }
 
-          // v1.0.6 — TWO-WAY viewer: publish my camera/mic back to the
-          // sharer (off by default). First tap captures (permission
-          // prompt then, not on join); later taps just enable/disable
-          // via LiveKit — no re-offer, no signal. The host's PiP
-          // follows the track events.
-          function updateViewerButtons() {
-          camBtn.textContent = camOn ? "📷 Camera on" : "📷 Camera off";
-          camBtn.classList.toggle("on", camOn);
-          micBtn.textContent = micOn ? "🎙 Mic on" : "🎙 Mic off";
-          micBtn.classList.toggle("on", micOn);
-          localVideo.classList.toggle("on", camOn && !!localCamPub);
-        }
-          camBtn.addEventListener("click", async function () {
-          if (!lkRoom || ended) return;
-          var turningOn = !camOn;
-          try {
-          var pub = await lkRoom.localParticipant.setCameraEnabled(turningOn);
-          if (turningOn && pub && pub.track) {
-          localCamPub = pub;
-          pub.track.attach(localVideo);
-          localVideo.play().catch(function () {});
-        } else if (!turningOn && localCamPub && localCamPub.track) {
-          localCamPub.track.detach();
-        }
-          camOn = turningOn;
-        } catch (e) { return; }
-          updateViewerButtons();
-        });
-          micBtn.addEventListener("click", async function () {
-          if (!lkRoom || ended) return;
-          var turningOn = !micOn;
-          try {
-          await lkRoom.localParticipant.setMicrophoneEnabled(turningOn);
-          micOn = turningOn;
-        } catch (e) { return; }
-          updateViewerButtons();
-        });
+                     // v1.0.6 — TWO-WAY viewer: publish my camera/mic back to the
+                     // sharer (off by default). First tap captures (permission
+                     // prompt then, not on join); later taps just enable/disable
+                     // via LiveKit — no re-offer, no signal. The host's PiP
+                     // follows the track events.
+                     function updateViewerButtons() {
+                     camBtn.textContent = camOn ? "📷 Camera on" : "📷 Camera off";
+                     camBtn.classList.toggle("on", camOn);
+                     micBtn.textContent = micOn ? "🎙 Mic on" : "🎙 Mic off";
+                     micBtn.classList.toggle("on", micOn);
+                     localVideo.classList.toggle("on", camOn && !!localCamPub);
+                     }
+                     camBtn.addEventListener("click", async function () {
+                     if (!lkRoom || ended) return;
+                     var turningOn = !camOn;
+                     try {
+                     var pub = await lkRoom.localParticipant.setCameraEnabled(turningOn);
+                     if (turningOn && pub && pub.track) {
+                     localCamPub = pub;
+                     pub.track.attach(localVideo);
+                     localVideo.play().catch(function () {});
+                     } else if (!turningOn && localCamPub && localCamPub.track) {
+                     localCamPub.track.detach();
+                     }
+                     camOn = turningOn;
+                     } catch (e) { return; }
+                     updateViewerButtons();
+                     });
+                     micBtn.addEventListener("click", async function () {
+                     if (!lkRoom || ended) return;
+                     var turningOn = !micOn;
+                     try {
+                     await lkRoom.localParticipant.setMicrophoneEnabled(turningOn);
+                     micOn = turningOn;
+                     } catch (e) { return; }
+                     updateViewerButtons();
+                     });
 
-          async function connect() {
-          if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-          if (!window.LivekitClient) {
-          showEnded("Could not load the video player.", "Check your connection and reload the page.");
-          return;
-        }
-          if (reconnectAttempts === 0) {
-          showState("Waiting for the sharer…", "The share starts as soon as they are live.", true);
-        }
-          // v1.2.1 — the 30 s "sharer is offline" timer used to be
-          // armed BEFORE connecting: on a slow link the viewer sat on
-          // "livekit: connecting…" past 30 s and the page gave up with
-          // the WRONG message while the host was live. The timer now
-          // arms only AFTER a successful connect (armWatchTimer) —
-          // "connected but no track in 30 s" is the true offline case.
-          if (watchTimer) clearTimeout(watchTimer);
-          // Token first: the server checks the link password and mints
-          // a short-lived LiveKit token (no login — the password in the
-          // link is the only credential, same as /share/info above).
-          var tok;
-          diag.token = "fetching…"; updateDiag();
-          try {
-          var r = await fetch("/livekit/web-token?room=" + encodeURIComponent(room) +
-          "&p=" + encodeURIComponent(pwd));
-          if (!r.ok) throw new Error("token HTTP " + r.status);
-          tok = await r.json();
-          diag.token = "ok"; updateDiag();
-        } catch (e) {
-          diag.token = "failed (" + (e && e.message ? e.message : "error") + ")";
-          updateDiag();
-          showEnded("Could not join the share.", "The link may have ended.");
-          return;
-        }
-          hostUsername = tok.host_username || "";
-          // E2EE: the shared key is the link password itself — the app
-          // host derives the same key, so the media decrypts here and
-          // nowhere else (not even on LiveKit's servers).
-          var keyProvider;
-          try {
-          keyProvider = new LivekitClient.ExternalE2EEKeyProvider();
-          // v1.2.0 — E2EE KEY FIX (proven from livekit-client's own
-          // source, not guessed): setKey(string) derives the key
-          // with PBKDF2 (100k iterations), but the Flutter app's
-          // E2EEOptions.sharedKey passes the password's raw bytes
-          // to the native key provider, which ratchets them with
-          // HKDF — a DIFFERENT key from the same password. The
-          // viewer joined the room (signalling worked — the host
-          // saw "@web-… is watching") but could never decrypt a
-          // frame, so no track ever appeared and the page waited on
-          // "Waiting for the sharer…" forever. Passing the password
-          // as raw bytes selects the HKDF path — the same derivation
-          // the app uses — so the keys match and the media
-          // decrypts. (Share passwords are ASCII, so these UTF-8
-          // bytes are byte-for-byte the app's UTF-16 code units.)
-          await keyProvider.setKey(new TextEncoder().encode(pwd).buffer);
-        } catch (e) {
-          showEnded("Could not start encryption.", "Try a newer browser.");
-          return;
-        }
-          // v1.2.3 — E2EE WORKER (the real viewer bug): livekit-client's
-          // E2EE needs a Web Worker that does the frame decrypt. The
-          // page passed only { keyProvider } — no `worker` — so the SDK
-          // had nothing to post keys/RTP maps to ("worker is missing"),
-          // the join stalled at \"livekit: connecting…\" and no frame
-          // could ever be decrypted. A cross-origin Worker URL is not
-          // allowed, so fetch the SDK's own classic worker script from
-          // the same pinned CDN version and run it from a blob: URL.
-          var e2eeWorker;
-          try {
-          var wr = await fetch("https://cdn.jsdelivr.net/npm/livekit-client@2.15.16/dist/livekit-client.e2ee.worker.js");
-          if (!wr.ok) throw new Error("HTTP " + wr.status);
-          var wtxt = await wr.text();
-          e2eeWorker = new Worker(URL.createObjectURL(new Blob([wtxt], { type: "text/javascript" })));
-        } catch (e) {
-          diag.livekit = "e2ee worker failed (" + (e && e.message ? e.message : "error") + ")";
-          updateDiag();
-          showEnded("Could not start encryption.", "Check your connection and reload the page.");
-          return;
-        }
-          var roomObj = new LivekitClient.Room({
-          adaptiveStream: true,
-          dynacast: true,
-          e2ee: { keyProvider: keyProvider, worker: e2eeWorker }
-        });
-          lkRoom = roomObj;
-          roomObj.on(LivekitClient.RoomEvent.TrackSubscribed, onTrackSubscribed);
-          roomObj.on(LivekitClient.RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
-          roomObj.on(LivekitClient.RoomEvent.ParticipantConnected, function (p) {
-          refreshPeople();
-        });
-          roomObj.on(LivekitClient.RoomEvent.ParticipantDisconnected, function (p) {
-          refreshPeople();
-          if (p.identity === hostUsername) {
-          showEnded("Share ended.", "The sharer stopped sharing.");
-        }
-        });
-          roomObj.on(LivekitClient.RoomEvent.Reconnecting, function () {
-          diag.livekit = "reconnecting"; updateDiag(); showReconnecting();
-        });
-          roomObj.on(LivekitClient.RoomEvent.Reconnected, function () {
-          diag.livekit = "connected"; updateDiag(); hideReconnecting();
-        });
-          roomObj.on(LivekitClient.RoomEvent.EncryptionError, function (err) {
-          diag.end = "e2ee error: " + (err && err.message ? err.message : "?"); updateDiag();
-        });
-          roomObj.on(LivekitClient.RoomEvent.Disconnected, function () {
-          diag.livekit = "disconnected"; updateDiag();
-          if (!ended) scheduleRejoin();
-        });
-          diag.livekit = "connecting…"; updateDiag();
-          // v1.2.1 — CONNECT TIMEOUT (user's screenshots 2026-12-06
-          // 12:20-12:21: "livekit: connecting… · people: 0" for 13-16 s
-          // and counting, while the phone had published 13 s earlier):
-          // room.connect() has no timeout of its own — on a slow link
-          // the WebSocket handshake can sit in CONNECTING forever, the
-          // promise never settles, and the viewer never joins (this is
-          // NOT the E2EE/decrypt failure — that only matters after a
-          // join). After 15 s without a settle, drop this attempt and
-          // let the rejoin loop try again with backoff; a later attempt
-          // usually gets through once the link frees up.
-          var connectTimedOut = false;
-          var connectTimer = setTimeout(function () {
-          connectTimedOut = true;
-          diag.livekit = "connect timeout (15s)"; updateDiag();
-          try { roomObj.disconnect(); } catch (e) {}
-          if (!ended) scheduleRejoin();
-        }, 15000);
-          try {
-          await roomObj.connect(tok.url, tok.token);
-          clearTimeout(connectTimer);
-          if (connectTimedOut || ended) return;
-          reconnectAttempts = 0;
-          diag.livekit = "connected"; diag.room = tok.room || ""; refreshPeople();
-          armWatchTimer();
-          // The host may already be publishing (joined late): attach
-          // tracks that are already in the room — the SDK also fires
-          // TrackSubscribed for them, but the sweep covers the race
-          // where the event fired before our listener attached.
-          roomObj.remoteParticipants.forEach(function (participant) {
-          participant.videoTrackPublications.forEach(function (pub) {
-          if (pub.track) onTrackSubscribed(pub.track, pub, participant);
-        });
-          participant.audioTrackPublications.forEach(function (pub) {
-          if (pub.track) onTrackSubscribed(pub.track, pub, participant);
-        });
-        });
-        } catch (e) {
-          clearTimeout(connectTimer);
-          if (connectTimedOut) return; // the timer already rejoin-scheduled
-          diag.livekit = "connect failed (" + (e && e.message ? e.message : "error") + ")";
-          updateDiag();
-          if (!ended) scheduleRejoin();
-        }
-        }
+                     async function connect() {
+                     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+                     if (!window.LivekitClient) {
+                     showEnded("Could not load the video player.", "Check your connection and reload the page.");
+                     return;
+                     }
+                     if (reconnectAttempts === 0) {
+                     showState("Waiting for the sharer…", "The share starts as soon as they are live.", true);
+                     }
+                     // v1.2.1 — the 30 s "sharer is offline" timer used to be
+                     // armed BEFORE connecting: on a slow link the viewer sat on
+                     // "livekit: connecting…" past 30 s and the page gave up with
+                     // the WRONG message while the host was live. The timer now
+                     // arms only AFTER a successful connect (armWatchTimer) —
+                     // "connected but no track in 30 s" is the true offline case.
+                     if (watchTimer) clearTimeout(watchTimer);
+                     // Token first: the server checks the link password and mints
+                     // a short-lived LiveKit token (no login — the password in the
+                     // link is the only credential, same as /share/info above).
+                     var tok;
+                     diag.token = "fetching…"; updateDiag();
+                     try {
+                     var r = await fetch("/livekit/web-token?room=" + encodeURIComponent(room) +
+                     "&p=" + encodeURIComponent(pwd));
+                     if (!r.ok) throw new Error("token HTTP " + r.status);
+                     tok = await r.json();
+                     diag.token = "ok"; updateDiag();
+                     } catch (e) {
+                     diag.token = "failed (" + (e && e.message ? e.message : "error") + ")";
+                     updateDiag();
+                     showEnded("Could not join the share.", "The link may have ended.");
+                     return;
+                     }
+                     hostUsername = tok.host_username || "";
+                     // E2EE: the shared key is the link password itself — the app
+                     // host derives the same key, so the media decrypts here and
+                     // nowhere else (not even on LiveKit's servers).
+                     var keyProvider;
+                     try {
+                     keyProvider = new LivekitClient.ExternalE2EEKeyProvider();
+                     // v1.2.0 — E2EE KEY FIX (proven from livekit-client's own
+                     // source, not guessed): setKey(string) derives the key
+                     // with PBKDF2 (100k iterations), but the Flutter app's
+                     // E2EEOptions.sharedKey passes the password's raw bytes
+                     // to the native key provider, which ratchets them with
+                     // HKDF — a DIFFERENT key from the same password. The
+                     // viewer joined the room (signalling worked — the host
+                     // saw "@web-… is watching") but could never decrypt a
+                     // frame, so no track ever appeared and the page waited on
+                     // "Waiting for the sharer…" forever. Passing the password
+                     // as raw bytes selects the HKDF path — the same derivation
+                     // the app uses — so the keys match and the media
+                     // decrypts. (Share passwords are ASCII, so these UTF-8
+                     // bytes are byte-for-byte the app's UTF-16 code units.)
+                     // v1.2.3 — KEY DERIVATION REVERTED to the string path
+                     // (PBKDF2). The v1.2.0 comment above was WRONG: the app's
+                     // native libwebrtc (webrtc-sdk m137, frame_crypto_transformer)
+                     // defaults key_derivation_algorithm to kPBKDF2 (100000 iter,
+                     // SHA-256, salt "LKFrameEncryptionKey") over the raw
+                     // password bytes — exactly what the JS SDK does for
+                     // setKey(string). The HKDF (ArrayBuffer) path made the keys
+                     // differ, so frames arrived (download KiB/s > 0, LIVE) but
+                     // never decrypted = black screen.
+                     await keyProvider.setKey(pwd);
+                     } catch (e) {
+                     showEnded("Could not start encryption.", "Try a newer browser.");
+                     return;
+                     }
+                     // v1.2.3 — E2EE WORKER (the real viewer bug): livekit-client's
+                     // E2EE needs a Web Worker that does the frame decrypt. The
+                     // page passed only { keyProvider } — no `worker` — so the SDK
+                     // had nothing to post keys/RTP maps to ("worker is missing"),
+                     // the join stalled at \"livekit: connecting…\" and no frame
+                     // could ever be decrypted. A cross-origin Worker URL is not
+                     // allowed, so fetch the SDK's own classic worker script from
+                     // the same pinned CDN version and run it from a blob: URL.
+                     var e2eeWorker;
+                     try {
+                     var wr = await fetch("https://cdn.jsdelivr.net/npm/livekit-client@2.15.16/dist/livekit-client.e2ee.worker.js");
+                     if (!wr.ok) throw new Error("HTTP " + wr.status);
+                     var wtxt = await wr.text();
+                     e2eeWorker = new Worker(URL.createObjectURL(new Blob([wtxt], { type: "text/javascript" })));
+                     } catch (e) {
+                     diag.livekit = "e2ee worker failed (" + (e && e.message ? e.message : "error") + ")";
+                     updateDiag();
+                     showEnded("Could not start encryption.", "Check your connection and reload the page.");
+                     return;
+                     }
+                     var roomObj = new LivekitClient.Room({
+                     adaptiveStream: true,
+                     dynacast: true,
+                     e2ee: { keyProvider: keyProvider, worker: e2eeWorker }
+                     });
+                     lkRoom = roomObj;
+                     roomObj.on(LivekitClient.RoomEvent.TrackSubscribed, onTrackSubscribed);
+                     roomObj.on(LivekitClient.RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+                     roomObj.on(LivekitClient.RoomEvent.ParticipantConnected, function (p) {
+                     refreshPeople();
+                     });
+                     roomObj.on(LivekitClient.RoomEvent.ParticipantDisconnected, function (p) {
+                     refreshPeople();
+                     if (p.identity === hostUsername) {
+                     showEnded("Share ended.", "The sharer stopped sharing.");
+                     }
+                     });
+                     roomObj.on(LivekitClient.RoomEvent.Reconnecting, function () {
+                     diag.livekit = "reconnecting"; updateDiag(); showReconnecting();
+                     });
+                     roomObj.on(LivekitClient.RoomEvent.Reconnected, function () {
+                     diag.livekit = "connected"; updateDiag(); hideReconnecting();
+                     });
+                     roomObj.on(LivekitClient.RoomEvent.EncryptionError, function (err) {
+                     diag.end = "e2ee error: " + (err && err.message ? err.message : "?"); updateDiag();
+                     });
+                     roomObj.on(LivekitClient.RoomEvent.Disconnected, function () {
+                     diag.livekit = "disconnected"; updateDiag();
+                     if (!ended) scheduleRejoin();
+                     });
+                     diag.livekit = "connecting…"; updateDiag();
+                     // v1.2.1 — CONNECT TIMEOUT (user's screenshots 2026-12-06
+                     // 12:20-12:21: "livekit: connecting… · people: 0" for 13-16 s
+                     // and counting, while the phone had published 13 s earlier):
+                     // room.connect() has no timeout of its own — on a slow link
+                     // the WebSocket handshake can sit in CONNECTING forever, the
+                     // promise never settles, and the viewer never joins (this is
+                     // NOT the E2EE/decrypt failure — that only matters after a
+                     // join). After 15 s without a settle, drop this attempt and
+                     // let the rejoin loop try again with backoff; a later attempt
+                     // usually gets through once the link frees up.
+                     var connectTimedOut = false;
+                     var connectTimer = setTimeout(function () {
+                     connectTimedOut = true;
+                     diag.livekit = "connect timeout (15s)"; updateDiag();
+                     try { roomObj.disconnect(); } catch (e) {}
+                     if (!ended) scheduleRejoin();
+                     }, 15000);
+                     try {
+                     await roomObj.connect(tok.url, tok.token);
+                     clearTimeout(connectTimer);
+                     if (connectTimedOut || ended) return;
+                     reconnectAttempts = 0;
+                     diag.livekit = "connected"; diag.room = tok.room || ""; refreshPeople();
+                     armWatchTimer();
+                     // The host may already be publishing (joined late): attach
+                     // tracks that are already in the room — the SDK also fires
+                     // TrackSubscribed for them, but the sweep covers the race
+                     // where the event fired before our listener attached.
+                     roomObj.remoteParticipants.forEach(function (participant) {
+                     participant.videoTrackPublications.forEach(function (pub) {
+                     if (pub.track) onTrackSubscribed(pub.track, pub, participant);
+                     });
+                     participant.audioTrackPublications.forEach(function (pub) {
+                     if (pub.track) onTrackSubscribed(pub.track, pub, participant);
+                     });
+                     });
+                     } catch (e) {
+                     clearTimeout(connectTimer);
+                     if (connectTimedOut) return; // the timer already rejoin-scheduled
+                     diag.livekit = "connect failed (" + (e && e.message ? e.message : "error") + ")";
+                     updateDiag();
+                     if (!ended) scheduleRejoin();
+                     }
+                     }
 
-          if (!room || !pwd) {
-          showEnded("This share link is incomplete.", "Open the full link the sharer sent you.");
-          return;
-        }
-          // Validate the link (and learn screen vs camera + host name)
-          // before opening the signalling socket.
-          fetch("/share/info?room=" + encodeURIComponent(room) +
-          "&pwd=" + encodeURIComponent(pwd))
-          .then(function (r) {
-          if (!r.ok) throw new Error("invalid");
-          return r.json();
-        })
-          .then(function (info) {
-          diag.info = "ok (" + (info.kind || "?") + ")"; updateDiag();
-          // v0.6.16: "microphone" is audio-only — label, footer and
-          // fullscreen button follow it. v0.6.18: screen/camera carry
-          // a mic track too (off by default), so the header mute
-          // button is shown for every kind.
-          isMic = info.kind === "microphone";
-          var isCamera = info.kind === "camera";
-          kindLabel.textContent = isMic ? "Microphone share"
-          : (isCamera ? "Camera share" : "Screen share");
-          muteBtn.style.display = "inline-block";
-          updateMuteButtons();
-          if (isMic) {
-          fsBtn.style.display = "none";
-          micMuteBtn.style.display = "inline-block";
-          footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
-          "</b> is sharing their microphone live — audio only, no video.";
-        } else {
-          footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
-          "</b> is sharing their " + (isCamera ? "camera" : "screen") +
-          " live — video + mic audio (mic off by default).";
-        }
-          connect();
-          // v1.0.6 — two-way viewer: Camera/Mic controls for screen
-          // and camera shares (microphone sessions stay audio-only).
-          if (!isMic) viewerBar.style.display = "flex";
-        })
-          .catch(function () {
-          diag.info = "failed"; diag.end = "invalid link"; updateDiag();
-          showEnded("This share link is invalid or has ended.",
-          "The sharer may have stopped sharing. Ask them for a fresh link.");
-        });
+                     if (!room || !pwd) {
+                     showEnded("This share link is incomplete.", "Open the full link the sharer sent you.");
+                     return;
+                     }
+                     // Validate the link (and learn screen vs camera + host name)
+                     // before opening the signalling socket.
+                     fetch("/share/info?room=" + encodeURIComponent(room) +
+                     "&pwd=" + encodeURIComponent(pwd))
+                     .then(function (r) {
+                     if (!r.ok) throw new Error("invalid");
+                     return r.json();
+                     })
+                     .then(function (info) {
+                     diag.info = "ok (" + (info.kind || "?") + ")"; updateDiag();
+                     // v0.6.16: "microphone" is audio-only — label, footer and
+                     // fullscreen button follow it. v0.6.18: screen/camera carry
+                     // a mic track too (off by default), so the header mute
+                     // button is shown for every kind.
+                     isMic = info.kind === "microphone";
+                     var isCamera = info.kind === "camera";
+                     kindLabel.textContent = isMic ? "Microphone share"
+                     : (isCamera ? "Camera share" : "Screen share");
+                     muteBtn.style.display = "inline-block";
+                     updateMuteButtons();
+                     if (isMic) {
+                     fsBtn.style.display = "none";
+                     micMuteBtn.style.display = "inline-block";
+                     footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
+                     "</b> is sharing their microphone live — audio only, no video.";
+                     } else {
+                     footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
+                     "</b> is sharing their " + (isCamera ? "camera" : "screen") +
+                     " live — video + mic audio (mic off by default).";
+                     }
+                     connect();
+                     // v1.0.6 — two-way viewer: Camera/Mic controls for screen
+                     // and camera shares (microphone sessions stay audio-only).
+                     if (!isMic) viewerBar.style.display = "flex";
+                     })
+                     .catch(function () {
+                     diag.info = "failed"; diag.end = "invalid link"; updateDiag();
+                     showEnded("This share link is invalid or has ended.",
+                     "The sharer may have stopped sharing. Ask them for a fresh link.");
+                     });
 
-          function escapeHtml(s) {
-          return String(s).replace(/[&<>"']/g, function (c) {
-          return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-        });
-        }
-        })();
-          </script>
+                     function escapeHtml(s) {
+                     return String(s).replace(/[&<>"']/g, function (c) {
+                     return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+                     });
+                     }
+                     })();
+                     </script>
   </body>
 </html>
