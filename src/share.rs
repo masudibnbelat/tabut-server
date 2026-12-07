@@ -1,9 +1,9 @@
 //! Share sessions: short-lived Screen / Camera / Microphone Share rooms.
 //!
 //! A share is NOT a call and NOT a stored message. The server only
-//! mints and validates the room: it never sees SDP, ICE, or video
-//! (those ride the live WebSocket `signal` relay, opaque to the
-//! server, exactly like calls — see ws.rs).
+//! mints and validates the room: the media itself rides the
+//! built-in frame relay (relay.rs) as AES-GCM ciphertext, opaque
+//! to the server — it forwards frames it cannot decrypt.
 //!
 //!   POST /share/create   (authed) — host creates a session. With a
 //!     real `viewer_username` it is for ONE invited peer only;
@@ -276,17 +276,22 @@ pub async fn revoke_share(
     if changed == 0 {
         return Err(ApiError::not_found("no such share session"));
     }
+    // v1.3.0: close the live relay room too, so viewers end at
+    // once instead of waiting for a share-bye they may have
+    // missed. The relay sends them `ended` and closes every
+    // socket in the room (host included).
+    crate::relay::close_room(&state, &room_id).await;
     tracing::info!(room_id = %room_id, "share session revoked");
     Ok(Json(json!({ "status": "revoked" })))
 }
 
-/// Push a `share-bye` to EVERY viewer of a room — app viewers
-/// (recorded by /share/join, reached over their normal /ws) and
-/// the browser tab (in `share_viewers`). The frame shape is the
-/// one both viewers already handle: the app's ShareService
-/// `_onSignal` 'share-bye' case and the browser page's
-/// `share-bye` handler. Best-effort per viewer: a dead channel
-/// is skipped, never an error.
+/// Push a `share-bye` to every APP viewer of a room (recorded
+/// by /share/join, reached over their normal /ws) — the frame
+/// shape the app's ShareService `_onSignal` 'share-bye' case
+/// already handles. Browser viewers are ended by the relay
+/// itself (`relay::close_room` sends them `ended`); they have
+/// no /ws socket to push to. Best-effort per viewer: a dead
+/// channel is skipped, never an error.
 pub async fn notify_share_ended(
     state: &AppState,
     room_id: &str,
@@ -316,11 +321,6 @@ pub async fn notify_share_ended(
                 let _ = tx.send(frame.clone());
             }
         }
-    }
-    // Browser tab.
-    let viewers = state.share_viewers.lock().await;
-    if let Some((tx, _)) = viewers.get(room_id) {
-        let _ = tx.send(frame);
     }
 }
 
@@ -363,6 +363,10 @@ pub async fn end_shares_for_host(state: &AppState, host_user_id: &str) {
     };
     for (room_id, _) in &rooms {
         notify_share_ended(state, room_id, host_user_id, &host_username).await;
+        // v1.3.0: the host is gone, so the relay room must end
+        // too — viewers get `ended` and their sockets close
+        // instead of freezing on the last frame.
+        crate::relay::close_room(state, room_id).await;
     }
     let db = state.db.lock().await;
     let _ = db.execute(

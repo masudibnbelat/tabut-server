@@ -20,11 +20,11 @@ mod errors;
 mod fcm;
 mod handlers;
 mod keys;
-mod livekit;
 mod media;
 mod prekeys;
 mod ratelimit;
 mod recovery;
+mod relay;
 mod share;
 mod state;
 mod stories;
@@ -120,8 +120,8 @@ async fn main() {
         media_dir: config.media_dir.clone(),
         fcm: Arc::new(fcm::FcmClient::new()),
         pending_calls: Arc::new(Mutex::new(HashMap::new())),
-        share_viewers: Arc::new(Mutex::new(HashMap::new())),
         share_app_viewers: Arc::new(Mutex::new(HashMap::new())),
+        relay_rooms: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // Hourly janitor: drop envelopes older than 7 days and media older
@@ -280,19 +280,19 @@ async fn main() {
         .route("/share/create", post(share::create_share))
         .route("/share/join", post(share::join_share))
         .route("/share/revoke", post(share::revoke_share))
-        // LiveKit share tokens (v1.1.2): screen / camera share
-        // rides LiveKit Cloud (SFU) now, not P2P. The app asks for
-        // a token with the share password; the browser viewer asks
-        // without login, password only.
-        .route("/livekit/share-token", post(livekit::share_token))
-        .route("/livekit/web-token", get(livekit::web_share_token))
-        // Browser viewer (v0.6.5): GET /share/:roomId serves the
-        // watch page, /share/info validates the link, /share/ws is
-        // the anonymous signalling socket. No login needed — the
-        // password in the link is the credential.
+        // Share relay (v1.3.0): screen / camera share rides this
+        // server's own WebSocket frame relay (relay.rs) — no
+        // LiveKit, no third-party SFU, no per-minute limit. App
+        // clients connect with their token and prove the share
+        // password in the first frame; the browser viewer connects
+        // without a token and is receive-only.
+        .route("/relay/share", get(relay::relay_handler))
+        // Browser viewer: GET /share/:roomId serves the watch
+        // page, /share/info validates the link. No login needed —
+        // the password in the link is the credential. The page
+        // itself joins the relay above as a web viewer.
         .route("/share/:roomId", get(web_share::share_page))
         .route("/share/info", get(web_share::share_info))
-        .route("/share/ws", get(web_share::share_ws_handler))
         .route("/recovery/secret/set", post(recovery::set_secret))
         .route("/recovery/secret/confirm", post(recovery::confirm_secret))
         .route("/recovery/words/status", get(recovery::words_status))

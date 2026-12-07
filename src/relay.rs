@@ -1,0 +1,741 @@
+//! Built-in share relay (v1.3.0) — CalNyx-style frame relay for
+//! screen / camera share, replacing LiveKit Cloud entirely.
+//!
+//! Why: LiveKit Cloud imposed participant/minute limits and needed
+//! a third-party SFU + API keys. This relay is self-hosted inside
+//! this server, so a share runs as long as the host keeps it live
+//! and costs nothing per minute. Both phones connect OUT to this
+//! server over one WebSocket, so mobile-data <-> Wi-Fi (CGNAT)
+//! works with no P2P path, no STUN/TURN, and no port forwarding —
+//! the same property the CalNyx relay had.
+//!
+//! Protocol (shared with the app; see README "Share relay"):
+//! * `GET /relay/share?token=<app token>` — app clients. A token
+//!   that is present but invalid is rejected with 401 BEFORE the
+//!   upgrade. The browser viewer connects with NO token and may
+//!   only ever be a receive-only web viewer.
+//! * First text frame (within 10 s, else the socket closes):
+//!   host `{"type":"host","room_id":"...","password":"..."}`,
+//!   app viewer `{"type":"join",...}`, browser
+//!   `{"type":"join-web",...}`. The room + password are validated
+//!   against `share_sessions` exactly like the old LiveKit token
+//!   endpoint did: not revoked, not expired, Argon2 password
+//!   check, then the allowed rule (host must own the session; an
+//!   app viewer must be the invited peer, or anyone except the
+//!   host for an open-link `"*"` session; a web viewer needs the
+//!   password only and can never publish).
+//! * Reply: `{"type":"ready","role":"host"|"viewer"|"web",
+//!   "kind":"screen"|"camera","host_username":"..."}` or
+//!   `{"type":"error","message":"..."}` and the socket closes.
+//! * Later text frames: `{"type":"media-state","video":bool,
+//!   "mic":bool}` is forwarded to the opposite side as
+//!   `{"type":"peer-media","video":bool,"mic":bool,
+//!   "username":"..."}`; `{"type":"leave"}` ends this socket.
+//!   The host also gets `{"type":"viewers","count":n}` (app
+//!   viewers only), `{"type":"peer-joined","username":"..."}` and
+//!   `{"type":"peer-left","username":"..."}`. Viewers get
+//!   `{"type":"ended","message":"..."}` when the host disconnects
+//!   or the session is revoked.
+//! * Binary frames are OPAQUE to this server:
+//!   `[kind u8: 1=video, 2=audio][seq u32 BE][nonce 12]
+//!   [AES-256-GCM ciphertext]`. The server prepends one
+//!   sender-role byte (`0`=host, `1`=viewer) and forwards: host
+//!   frames to every app viewer + web viewer, viewer frames to
+//!   the host only, web-viewer binary is dropped. Oversize
+//!   frames are dropped (video > 512 KiB, audio > 64 KiB).
+//! * E2E is client-side only: the key is HKDF-SHA256 over the
+//!   share password (salt = room id, info = "tabut-relay-v1").
+//!   This server never derives it, never decrypts a frame, and
+//!   never logs a password or a frame — at most a room id, a
+//!   username, and a role.
+//!
+//! Backpressure: every connection has a bounded outbound channel
+//! (32 frames) and forwarding uses `try_send` — a slow viewer
+//! drops frames (latest wins, like CalNyx's acquireLatestImage)
+//! instead of buffering without bound or stalling the host.
+//!
+//! One host per room: a second host gets "share already live".
+//! A viewer may join before the host's relay socket connects
+//! (the session row already exists); the room shell waits, and
+//! the host learns about waiting viewers when it connects. The
+//! host disconnecting ends the room for everyone.
+
+use crate::{auth, db, errors::ApiError, state::AppState};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Query, State,
+    },
+    response::IntoResponse,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::HashMap, time::Duration};
+use tokio::sync::mpsc;
+
+/// Client frame kinds (first byte of a binary frame).
+const FRAME_VIDEO: u8 = 1;
+const FRAME_AUDIO: u8 = 2;
+/// Sender-role bytes prepended by the server on forwarded frames.
+const ROLE_BYTE_HOST: u8 = 0;
+const ROLE_BYTE_VIEWER: u8 = 1;
+/// Size caps for one client binary frame, header included.
+const MAX_VIDEO_FRAME: usize = 512 * 1024;
+const MAX_AUDIO_FRAME: usize = 64 * 1024;
+/// Smallest legal frame: kind(1) + seq(4) + nonce(12) + GCM tag(16).
+const MIN_FRAME: usize = 1 + 4 + 12 + 16;
+/// Outbound queue per connection — drop-on-full, never unbounded.
+const OUTBOUND_CAPACITY: usize = 32;
+/// The first text frame must arrive inside this window.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+/// Server-initiated ping cadence (dead-socket detection).
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Text frames are tiny control JSON; anything bigger is junk.
+const MAX_TEXT_FRAME: usize = 8 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RelayRole {
+    Host,
+    Viewer,
+    Web,
+}
+
+impl RelayRole {
+    fn as_str(&self) -> &'static str {
+        match self {
+            RelayRole::Host => "host",
+            RelayRole::Viewer => "viewer",
+            RelayRole::Web => "web",
+        }
+    }
+}
+
+/// One outbound item for a relay connection's writer side.
+pub enum RelayOut {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// One live relay connection, as stored in its room.
+#[derive(Clone)]
+pub struct RelayConn {
+    pub conn_id: String,
+    pub user_id: Option<String>,
+    pub username: String,
+    pub role: RelayRole,
+    pub tx: mpsc::Sender<RelayOut>,
+}
+
+/// One relay room, keyed by share `room_id` in `AppState`.
+pub struct RelayRoom {
+    pub kind: String,
+    pub host_user_id: String,
+    pub host_username: String,
+    pub host: Option<RelayConn>,
+    pub viewers: Vec<RelayConn>,
+    pub web_viewers: Vec<RelayConn>,
+}
+
+impl RelayRoom {
+    fn is_empty(&self) -> bool {
+        self.host.is_none() && self.viewers.is_empty() && self.web_viewers.is_empty()
+    }
+
+    /// App viewers only — web viewers never count toward the
+    /// host's viewer chip.
+    fn app_viewer_count(&self) -> usize {
+        self.viewers
+            .iter()
+            .filter(|c| c.role == RelayRole::Viewer)
+            .count()
+    }
+}
+
+/// `GET /relay/share` — upgrade, then run the relay handshake.
+/// A present-but-invalid token is a 401 before the upgrade; no
+/// token at all means "browser viewer candidate" and the first
+/// frame decides (only `join-web` is accepted without auth).
+pub async fn relay_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let user_id = match params.get("token") {
+        Some(token) if !token.trim().is_empty() => {
+            Some(auth::verify_token(&state.config.token_secret, token)?)
+        }
+        _ => None,
+    };
+    Ok(ws
+        .max_message_size(640 * 1024)
+        .max_frame_size(640 * 1024)
+        .on_upgrade(move |socket| handle_relay(socket, state, user_id)))
+}
+
+/// The first text frame on a relay socket.
+#[derive(Deserialize)]
+struct FirstMsg {
+    #[serde(rename = "type")]
+    msg_type: String,
+    room_id: Option<String>,
+    password: Option<String>,
+}
+
+/// A validated handshake: who this connection is and where it goes.
+struct Validated {
+    role: RelayRole,
+    room_id: String,
+    user_id: Option<String>,
+    username: String,
+    kind: String,
+    host_user_id: String,
+    host_username: String,
+}
+
+/// Validate the handshake against `share_sessions` — the same
+/// checks (and the same generic answers) the old LiveKit token
+/// endpoint used, so a relay join leaks nothing a token request
+/// did not. Returns the client-facing error message on failure.
+async fn validate(
+    state: &AppState,
+    user_id: &Option<String>,
+    first: &FirstMsg,
+) -> Result<Validated, String> {
+    let role = match first.msg_type.as_str() {
+        "host" => RelayRole::Host,
+        "join" => RelayRole::Viewer,
+        "join-web" => RelayRole::Web,
+        _ => return Err("unknown relay message".to_string()),
+    };
+    if role != RelayRole::Web && user_id.is_none() {
+        return Err("login required — log in again".to_string());
+    }
+    let room_id = first.room_id.clone().unwrap_or_default();
+    let room_id = room_id.trim().to_string();
+    let password = first.password.clone().unwrap_or_default();
+    if room_id.is_empty() {
+        return Err("share link is invalid or expired".to_string());
+    }
+    // Bound password guessing per room before the (deliberately
+    // expensive) Argon2 verify. Reconnects count too — a flaky
+    // mobile network can legitimately re-handshake many times —
+    // so the cap is looser than a pure guess limit; the 8-char
+    // random password and Argon2's cost do the real work.
+    if !state
+        .limiter
+        .allow(&format!("relay-join:{room_id}"), 60, Duration::from_secs(600))
+    {
+        return Err("too many attempts — try again later".to_string());
+    }
+    let row: Option<(String, String, String, String, i64, i64)> = {
+        let db = state.db.lock().await;
+        db.query_row(
+            "SELECT host_user_id, viewer_username, password_hash, kind, expires_at, revoked
+             FROM share_sessions WHERE room_id = ?1",
+            rusqlite::params![room_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .ok()
+    };
+    let (host_user_id, viewer_username, password_hash, kind, expires_at, revoked) = match row {
+        Some(v) => v,
+        None => return Err("share link is invalid or expired".to_string()),
+    };
+    let now = chrono::Utc::now().timestamp();
+    if revoked != 0 || now >= expires_at {
+        return Err("share link is invalid or expired".to_string());
+    }
+    if !auth::verify_secret(password.trim(), &password_hash) {
+        return Err("wrong share password".to_string());
+    }
+    // The session kind on the wire is screen|camera; an old
+    // "microphone" session is a camera share with audio.
+    let kind = if kind == "camera" || kind == "microphone" {
+        "camera".to_string()
+    } else {
+        "screen".to_string()
+    };
+    let (host_username, me_username) = {
+        let db = state.db.lock().await;
+        let host_username = db::get_user_by_id(&db, &host_user_id)
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_default();
+        let me_username = match user_id {
+            Some(id) => db::get_user_by_id(&db, id)
+                .ok()
+                .flatten()
+                .map(|u| u.username)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        (host_username, me_username)
+    };
+    let allowed = match role {
+        RelayRole::Host => user_id.as_deref() == Some(host_user_id.as_str()),
+        RelayRole::Viewer => {
+            user_id.as_deref() != Some(host_user_id.as_str())
+                && (viewer_username == "*" || me_username == viewer_username)
+        }
+        RelayRole::Web => true,
+    };
+    if !allowed {
+        return Err("share link is invalid or expired".to_string());
+    }
+    let username = match role {
+        RelayRole::Web => "web-viewer".to_string(),
+        _ => me_username,
+    };
+    Ok(Validated {
+        role,
+        room_id,
+        user_id: user_id.clone(),
+        username,
+        kind,
+        host_user_id,
+        host_username,
+    })
+}
+
+async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String>) {
+    let (mut sender, mut receiver) = socket.split();
+    let conn_id = uuid::Uuid::new_v4().to_string();
+
+    // --- Handshake: first text frame within 10 s. ---
+    let first = {
+        let deadline = tokio::time::Instant::now() + FIRST_FRAME_TIMEOUT;
+        let mut found: Option<FirstMsg> = None;
+        loop {
+            match tokio::time::timeout_at(deadline, receiver.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    found = serde_json::from_str(&text).ok();
+                    break;
+                }
+                // Ping/pong/binary before the handshake: ignore,
+                // the deadline still applies.
+                Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => continue,
+                _ => break,
+            }
+        }
+        found
+    };
+    let first = match first {
+        Some(f) => f,
+        None => {
+            let _ = sender
+                .send(Message::Text(
+                    json!({ "type": "error", "message": "relay handshake timed out" })
+                        .to_string(),
+                ))
+                .await;
+            let _ = sender.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let valid = match validate(&state, &user_id, &first).await {
+        Ok(v) => v,
+        Err(message) => {
+            let _ = sender
+                .send(Message::Text(
+                    json!({ "type": "error", "message": message }).to_string(),
+                ))
+                .await;
+            let _ = sender.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let Validated {
+        role,
+        room_id,
+        user_id: conn_user_id,
+        username,
+        kind,
+        host_user_id,
+        host_username,
+    } = valid;
+
+    // --- Register in the room. ---
+    let (tx, mut rx) = mpsc::channel::<RelayOut>(OUTBOUND_CAPACITY);
+    let conn = RelayConn {
+        conn_id: conn_id.clone(),
+        user_id: conn_user_id.clone(),
+        username: username.clone(),
+        role,
+        tx: tx.clone(),
+    };
+    let mut sends: Vec<(mpsc::Sender<RelayOut>, RelayOut)> = Vec::new();
+    let mut host_conflict = false;
+    {
+        let mut rooms = state.relay_rooms.lock().await;
+        if role == RelayRole::Host
+            && rooms
+                .get(&room_id)
+                .map(|r| r.host.is_some())
+                .unwrap_or(false)
+        {
+            host_conflict = true;
+        } else {
+            let room = rooms.entry(room_id.clone()).or_insert_with(|| RelayRoom {
+                kind: kind.clone(),
+                host_user_id: host_user_id.clone(),
+                host_username: host_username.clone(),
+                host: None,
+                viewers: Vec::new(),
+                web_viewers: Vec::new(),
+            });
+            // The DB row is authoritative for kind/host identity.
+            room.kind = kind.clone();
+            room.host_user_id = host_user_id.clone();
+            room.host_username = host_username.clone();
+            let ready = RelayOut::Text(
+                json!({
+                    "type": "ready",
+                    "role": role.as_str(),
+                    "kind": kind,
+                    "host_username": host_username,
+                })
+                .to_string(),
+            );
+            match role {
+                RelayRole::Host => {
+                    room.host = Some(conn.clone());
+                    sends.push((tx.clone(), ready));
+                    // Viewers who joined before the host connected
+                    // are announced now, so the host's viewer chip
+                    // and PiP state are right from the first frame.
+                    for viewer in &room.viewers {
+                        sends.push((
+                            tx.clone(),
+                            RelayOut::Text(
+                                json!({ "type": "peer-joined", "username": viewer.username })
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    sends.push((
+                        tx.clone(),
+                        RelayOut::Text(
+                            json!({ "type": "viewers", "count": room.app_viewer_count() }).to_string(),
+                        ),
+                    ));
+                }
+                RelayRole::Viewer => {
+                    // A reconnecting viewer replaces its stale
+                    // connection instead of double-counting.
+                    room.viewers
+                        .retain(|c| c.user_id != conn.user_id || c.conn_id == conn.conn_id);
+                    room.viewers.push(conn.clone());
+                    sends.push((tx.clone(), ready));
+                    if let Some(host) = &room.host {
+                        sends.push((
+                            host.tx.clone(),
+                            RelayOut::Text(
+                                json!({ "type": "peer-joined", "username": username })
+                                    .to_string(),
+                            ),
+                        ));
+                        sends.push((
+                            host.tx.clone(),
+                            RelayOut::Text(
+                                json!({ "type": "viewers", "count": room.app_viewer_count() })
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                }
+                RelayRole::Web => {
+                    room.web_viewers.push(conn.clone());
+                    sends.push((tx.clone(), ready));
+                }
+            }
+        }
+    }
+    if host_conflict {
+        let _ = sender
+            .send(Message::Text(
+                json!({ "type": "error", "message": "share already live" }).to_string(),
+            ))
+            .await;
+        let _ = sender.send(Message::Close(None)).await;
+        return;
+    }
+    // Drop our local sender clones: the room holds the only ones,
+    // so removing the room closes every member's outbound queue
+    // (after queued frames are delivered) and ends its socket.
+    drop(conn);
+    drop(tx);
+    for (target, out) in sends {
+        let _ = target.try_send(out);
+    }
+    tracing::info!(
+        room_id = %room_id,
+        role = role.as_str(),
+        username = %username,
+        "relay connected"
+    );
+
+    // --- Live loop: forward both directions until either ends. ---
+    let mut ping = tokio::time::interval_at(
+        tokio::time::Instant::now() + PING_INTERVAL,
+        PING_INTERVAL,
+    );
+    loop {
+        tokio::select! {
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.len() > MAX_TEXT_FRAME {
+                            continue;
+                        }
+                        if handle_text(&state, &room_id, role, &username, &text).await {
+                            break; // {"type":"leave"}
+                        }
+                    }
+                    Some(Ok(Message::Binary(data))) => {
+                        forward_binary(&state, &room_id, role, data).await;
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sender.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    _ => break,
+                }
+            }
+            outgoing = rx.recv() => {
+                match outgoing {
+                    Some(RelayOut::Text(text)) => {
+                        if sender.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(RelayOut::Binary(data)) => {
+                        if sender.send(Message::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Room closed / this connection replaced.
+                    None => break,
+                }
+            }
+            _ = ping.tick() => {
+                if sender.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    on_disconnect(&state, &room_id, &conn_id, role, &username).await;
+    let _ = sender.send(Message::Close(None)).await;
+    tracing::info!(
+        room_id = %room_id,
+        role = role.as_str(),
+        username = %username,
+        "relay disconnected"
+    );
+}
+
+/// Handle one post-handshake text frame. Returns true when the
+/// connection should end (`{"type":"leave"}`).
+async fn handle_text(
+    state: &AppState,
+    room_id: &str,
+    role: RelayRole,
+    username: &str,
+    text: &str,
+) -> bool {
+    let value: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    match value.get("type").and_then(|v| v.as_str()) {
+        Some("leave") => true,
+        Some("media-state") => {
+            // Web viewers are receive-only; their state means
+            // nothing to anyone and is never forwarded.
+            if role == RelayRole::Web {
+                return false;
+            }
+            let frame = json!({
+                "type": "peer-media",
+                "video": value.get("video").and_then(|v| v.as_bool()).unwrap_or(false),
+                "mic": value.get("mic").and_then(|v| v.as_bool()).unwrap_or(false),
+                "username": username,
+            })
+            .to_string();
+            let targets: Vec<mpsc::Sender<RelayOut>> = {
+                let rooms = state.relay_rooms.lock().await;
+                match rooms.get(room_id) {
+                    Some(room) => match role {
+                        RelayRole::Host => room
+                            .viewers
+                            .iter()
+                            .chain(room.web_viewers.iter())
+                            .map(|c| c.tx.clone())
+                            .collect(),
+                        RelayRole::Viewer => room
+                            .host
+                            .iter()
+                            .map(|c| c.tx.clone())
+                            .collect(),
+                        RelayRole::Web => Vec::new(),
+                    },
+                    None => Vec::new(),
+                }
+            };
+            for target in targets {
+                let _ = target.try_send(RelayOut::Text(frame.clone()));
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Forward one opaque binary frame with the sender-role byte
+/// prepended. Host -> all viewers + web; viewer -> host only;
+/// web -> dropped. Oversize / malformed frames are dropped.
+async fn forward_binary(state: &AppState, room_id: &str, role: RelayRole, data: Vec<u8>) {
+    if role == RelayRole::Web || data.len() < MIN_FRAME {
+        return;
+    }
+    let within_cap = match data[0] {
+        FRAME_VIDEO => data.len() <= MAX_VIDEO_FRAME,
+        FRAME_AUDIO => data.len() <= MAX_AUDIO_FRAME,
+        _ => false,
+    };
+    if !within_cap {
+        return;
+    }
+    let mut framed = Vec::with_capacity(data.len() + 1);
+    framed.push(match role {
+        RelayRole::Host => ROLE_BYTE_HOST,
+        _ => ROLE_BYTE_VIEWER,
+    });
+    framed.extend_from_slice(&data);
+    let targets: Vec<mpsc::Sender<RelayOut>> = {
+        let rooms = state.relay_rooms.lock().await;
+        match rooms.get(room_id) {
+            Some(room) => match role {
+                RelayRole::Host => room
+                    .viewers
+                    .iter()
+                    .chain(room.web_viewers.iter())
+                    .map(|c| c.tx.clone())
+                    .collect(),
+                RelayRole::Viewer => room.host.iter().map(|c| c.tx.clone()).collect(),
+                RelayRole::Web => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    };
+    for target in targets {
+        // Drop-on-full: a slow receiver skips frames instead of
+        // buffering them or stalling everyone else.
+        let _ = target.try_send(RelayOut::Binary(framed.clone()));
+    }
+}
+
+/// Remove this connection from its room and tell whoever needs
+/// to know. Host leaving ends the room; an app viewer leaving
+/// notifies the host; a web viewer leaving is silent. A
+/// connection that was already replaced/removed (conn_id no
+/// longer in the room) notifies nobody.
+async fn on_disconnect(
+    state: &AppState,
+    room_id: &str,
+    conn_id: &str,
+    role: RelayRole,
+    username: &str,
+) {
+    let mut sends: Vec<(mpsc::Sender<RelayOut>, RelayOut)> = Vec::new();
+    {
+        let mut rooms = state.relay_rooms.lock().await;
+        let mut remove_room = false;
+        if let Some(room) = rooms.get_mut(room_id) {
+            match role {
+                RelayRole::Host => {
+                    if room
+                        .host
+                        .as_ref()
+                        .map(|h| h.conn_id == conn_id)
+                        .unwrap_or(false)
+                    {
+                        for viewer in room.viewers.iter().chain(room.web_viewers.iter()) {
+                            sends.push((
+                                viewer.tx.clone(),
+                                RelayOut::Text(
+                                    json!({ "type": "ended", "message": "Share ended." })
+                                        .to_string(),
+                                ),
+                            ));
+                        }
+                        remove_room = true;
+                    }
+                }
+                RelayRole::Viewer => {
+                    let before = room.viewers.len();
+                    room.viewers.retain(|c| c.conn_id != conn_id);
+                    if room.viewers.len() != before {
+                        if let Some(host) = &room.host {
+                            sends.push((
+                                host.tx.clone(),
+                                RelayOut::Text(
+                                    json!({ "type": "peer-left", "username": username })
+                                        .to_string(),
+                                ),
+                            ));
+                            sends.push((
+                                host.tx.clone(),
+                                RelayOut::Text(
+                                    json!({ "type": "viewers", "count": room.app_viewer_count() })
+                                        .to_string(),
+                                ),
+                            ));
+                        }
+                    }
+                    remove_room = room.is_empty();
+                }
+                RelayRole::Web => {
+                    room.web_viewers.retain(|c| c.conn_id != conn_id);
+                    remove_room = room.is_empty();
+                }
+            }
+        }
+        if remove_room {
+            rooms.remove(room_id);
+        }
+    }
+    for (target, out) in sends {
+        let _ = target.try_send(out);
+    }
+}
+
+/// Close a room from outside (session revoked, or the host's
+/// account socket died past its grace window): every viewer and
+/// web viewer gets `ended`, then the room — and with it every
+/// member's outbound queue — is dropped, closing all sockets.
+pub async fn close_room(state: &AppState, room_id: &str) {
+    let targets: Vec<mpsc::Sender<RelayOut>> = {
+        let mut rooms = state.relay_rooms.lock().await;
+        match rooms.remove(room_id) {
+            Some(room) => room
+                .viewers
+                .iter()
+                .chain(room.web_viewers.iter())
+                .map(|c| c.tx.clone())
+                .collect(),
+            None => return,
+        }
+    };
+    let ended =
+        json!({ "type": "ended", "message": "Share ended." }).to_string();
+    for target in targets {
+        let _ = target.try_send(RelayOut::Text(ended.clone()));
+    }
+    tracing::info!(room_id = %room_id, "relay room closed");
+}

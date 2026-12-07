@@ -1,72 +1,66 @@
-//! Browser share viewer (v0.6.5): watch a screen/camera/microphone
-//! share in ANY browser — no Buraq app install needed for the viewer.
+//! Browser share viewer: watch a screen/camera share in ANY
+//! browser — no Tabut app install needed for the viewer.
 //!
-//! The user asked for a link that can be pasted into Chrome (or any
-//! browser, phone or desktop) and just plays. The old link was
-//! `buraq://share/<room>?pwd=<pwd>`, which only the app understood.
-//! The new link is `https://<server>/share/<room>?p=<pwd>`.
+//! The link is `https://<server>/share/<room>?p=<pwd>`; the
+//! password in the link is the only credential, exactly as it
+//! was for the app link.
 //!
-//! How it works, without a second protocol:
+//! How it works (v1.3.0, built-in relay):
 //! * `GET /share/:roomId` serves the self-contained viewer page
-//!   (src/share_viewer.html, no build step, no npm). It fetches
-//!   `/share/info` to validate the link, then opens
-//!   `GET /share/ws?room=<room>&pwd=<pwd>`.
-//! * The browser socket is ANONYMOUS — it has no Buraq account and
-//!   no /ws token, so it cannot use the normal peers map. The
-//!   server validates the room password (Argon2id hash, same as
-//!   /share/join) and registers the tab in
-//!   `AppState.share_viewers` keyed by room id.
-//! * The server forwards a `share-join` to the HOST app over the
-//!   host's normal /ws socket as soon as the tab connects, with
-//!   from/from_username "web-viewer". The host offers exactly as
-//!   it does for an app viewer (ShareService._onSignal
-//!   'share-join' -> _offerToViewer). The host addresses its
-//!   offer/ICE/bye to the pseudo-user "web-viewer"; ws.rs
-//!   intercepts that name and forwards the frame to the tab
-//!   instead of resolving a username (there is no such account).
-//! * The tab's answer/ICE ride its own /share/ws socket back to
-//!   the host the same way. The page is receive-only: it never
-//!   sends audio or video, never asks for mic/camera.
-//! * Revoke still kills everything at once: the host's Stop sends
-//!   `share-bye` to "web-viewer", ws.rs forwards it, and the tab
-//!   shows "Share ended". A tab closing sends `share-bye` (with
-//!   viewer_kind "web") to the host so the host frees its
-//!   PeerConnection for the next viewer WITHOUT revoking the
-//!   session — the link stays live until the host presses Stop.
-//! * One browser viewer per room at a time; a new tab replaces the
-//!   old one. The password in the URL is the only credential —
-//!   the same 8-char secret the app link already carried — and
-//!   /share/info never returns it, only the kind + host name.
+//!   (src/share_viewer.html, no build step, no npm, no external
+//!   SDK). The page reads the password from `?p=`, validates it
+//!   via `/share/info`, derives the E2E key in the browser with
+//!   WebCrypto (HKDF-SHA256 over the password, salt = room id,
+//!   info = "tabut-relay-v1" — the same derivation the app
+//!   uses), then opens `GET /relay/share` with NO token and
+//!   joins as a receive-only web viewer (`join-web`).
+//! * The relay forwards the host's encrypted frames to the tab;
+//!   the page decrypts AES-256-GCM locally and draws JPEG frames
+//!   into an <img>, playing mic audio (PCM16LE 16 kHz mono)
+//!   through WebAudio. This server never holds the media key
+//!   and never decrypts a frame.
+//! * The page is receive-only: it never sends audio or video,
+//!   never asks for mic/camera, and the relay drops any binary
+//!   frame a web viewer tries to send.
+//! * Revoke ends everything at once: the relay sends the tab
+//!   `ended` and closes its socket, and the page shows
+//!   "Share ended". A tab closing simply leaves the relay room;
+//!   the link stays live until the host presses Stop.
+//! * `/share/info` never returns the password, only the kind +
+//!   host name + expiry. A wrong password gets the same generic
+//!   "invalid or expired" answer as a missing room, so the page
+//!   cannot probe which rooms exist.
 
-use crate::{
-    auth,
-    db,
-    errors::ApiError,
-    state::AppState,
-};
+use crate::{auth, db, errors::ApiError, state::AppState};
 use axum::{
-    extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
-    },
+    extract::{Path, Query, State},
+    http::StatusCode,
     response::{Html, IntoResponse},
     Json,
 };
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{collections::HashMap, time::Duration};
-use tokio::sync::mpsc;
 
-/// The viewer page. The room id comes from the URL path; the page
-/// itself reads the password from `?p=` and validates via
-/// /share/info before it opens the signalling socket.
-pub async fn share_page(Path(_room_id): Path<String>) -> Html<&'static str> {
-    Html(include_str!("share_viewer.html"))
+/// The viewer page. The room id comes from the URL path; the
+/// page itself reads the password from `?p=` and validates via
+/// /share/info before it joins the relay.
+pub async fn share_page(Path(room_id): Path<String>) -> impl IntoResponse {
+    // The old /share/ws signalling socket is gone (v1.3.0);
+    // without this guard the path would fall through to this
+    // route as room "ws" and serve a viewer page that can only
+    // fail. Answer a clean 404 instead.
+    if room_id == "ws" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not found" })),
+        )
+            .into_response();
+    }
+    Html(include_str!("share_viewer.html")).into_response()
 }
 
-/// One validated share session: what the viewer page and the
-/// browser socket both need, without ever returning the password.
-#[derive(Clone)]
+/// One validated share session: what the viewer page needs,
+/// without ever returning the password.
 struct ShareSessionInfo {
     room_id: String,
     host_user_id: String,
@@ -104,6 +98,12 @@ async fn lookup_share(
     if !auth::verify_secret(password.trim(), &password_hash) {
         return Err(ApiError::unauthorized("wrong share password"));
     }
+    // An old "microphone" session is a camera share with audio.
+    let kind = if kind == "microphone" {
+        "camera".to_string()
+    } else {
+        kind
+    };
     Ok(ShareSessionInfo {
         room_id: room.trim().to_string(),
         host_user_id,
@@ -113,8 +113,8 @@ async fn lookup_share(
 }
 
 /// Public, no-login: validate the link and tell the viewer page
-/// what it is watching (screen vs camera vs microphone, host name). The password
-/// is the credential; a wrong one gets the generic 404.
+/// what it is watching (screen vs camera, host name). The
+/// password is the credential; a wrong one gets the generic 404.
 pub async fn share_info(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
@@ -146,129 +146,4 @@ pub async fn share_info(
         "host_username": host_username,
         "expires_at": info.expires_at,
     })))
-}
-
-/// Anonymous browser signalling socket. Validated the same way as
-/// /share/info; a bad link never gets an upgrade.
-pub async fn share_ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<impl IntoResponse, ApiError> {
-    let room = query.get("room").cloned().unwrap_or_default();
-    let password = query
-        .get("pwd")
-        .cloned()
-        .or_else(|| query.get("p").cloned())
-        .unwrap_or_default();
-    let info = lookup_share(&state, &room, &password).await?;
-    Ok(ws.on_upgrade(move |socket| handle_share_ws(socket, state, info)))
-}
-
-/// Send one signal frame to the host app over its normal /ws
-/// socket, addressed from the pseudo-user "web-viewer".
-async fn forward_to_host(state: &AppState, host_user_id: &str, payload: Value) {
-    let frame = json!({
-        "type": "signal",
-        "from": "web-viewer",
-        "from_username": "web-viewer",
-        "payload": payload,
-    })
-    .to_string();
-    let peers = state.peers.lock().await;
-    if let Some((tx, _)) = peers.get(host_user_id) {
-        let _ = tx.send(frame);
-    }
-}
-
-async fn handle_share_ws(socket: WebSocket, state: AppState, info: ShareSessionInfo) {
-    let (mut sender, mut receiver) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let conn_id = uuid::Uuid::new_v4().to_string();
-    {
-        let mut viewers = state.share_viewers.lock().await;
-        // One browser viewer per room: a new tab replaces the old
-        // one (the old tab's channel just stops delivering).
-        viewers.insert(info.room_id.clone(), (tx, conn_id.clone()));
-    }
-    // The host offers as soon as it hears this — the tab itself
-    // never sends a join frame (a second join would make the host
-    // offer twice, and a failed second offer ends the share).
-    forward_to_host(
-        &state,
-        &info.host_user_id,
-        json!({
-            "kind": "share-join",
-            "room_id": info.room_id,
-            "from": "web-viewer",
-        }),
-    )
-    .await;
-
-    let mut send_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if sender.send(Message::Text(frame)).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let state2 = state.clone();
-    let host_user_id = info.host_user_id.clone();
-    let room_id = info.room_id.clone();
-    let mut recv_task = tokio::spawn(async move {
-        while let Some(Ok(msg)) = receiver.next().await {
-            let text = match msg {
-                Message::Text(t) => t,
-                Message::Close(_) => break,
-                _ => continue,
-            };
-            let value: Value = match serde_json::from_str(&text) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if value.get("type").and_then(|v| v.as_str()) != Some("signal") {
-                continue;
-            }
-            let payload = match value.get("payload") {
-                Some(p) => p.clone(),
-                None => continue,
-            };
-            // The tab's answer / ICE / bye go straight to the host
-            // app, which handles them exactly like an app viewer's
-            // (share-answer / share-ice / share-bye in
-            // ShareService._onSignal).
-            forward_to_host(&state2, &host_user_id, payload).await;
-        }
-    });
-
-    tokio::select! {
-        _ = &mut send_task => recv_task.abort(),
-        _ = &mut recv_task => send_task.abort(),
-    }
-    {
-        let mut viewers = state.share_viewers.lock().await;
-        let stale = viewers
-            .get(&room_id)
-            .map(|(_, id)| id == &conn_id)
-            .unwrap_or(false);
-        if stale {
-            viewers.remove(&room_id);
-        }
-    }
-    // Tab closed: free the host's PeerConnection for the next
-    // viewer. viewer_kind "web" is what stops the host revoking
-    // the session here — the link stays live until Stop.
-    forward_to_host(
-        &state,
-        &info.host_user_id,
-        json!({
-            "kind": "share-bye",
-            "room_id": info.room_id,
-            "from": "web-viewer",
-            "viewer_kind": "web",
-        }),
-    )
-    .await;
-    tracing::info!(room_id = %info.room_id, "browser share viewer disconnected");
 }

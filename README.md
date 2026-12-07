@@ -121,6 +121,11 @@ Auth: `Authorization: Bearer <token>` header, or `?token=<token>` for
 | `POST /recovery/confirm` | — | Prove with the 12-word phrase + new password. New password takes effect **24h after confirmation**. |
 | `POST /recovery/cancel` | Bearer | Cancel a pending/confirmed recovery (the old device's escape hatch). |
 | `GET /ws?token=...` | token | WebSocket relay (see below). |
+| `POST /share/create` | Bearer | Create a screen/camera share session: `{viewer_username, kind}` → `{room_id, password, kind, expires_at}`. Empty/`"*"` viewer = open link. |
+| `POST /share/join` | Bearer | Prove a share password: `{room_id, password}` → `{room_id, kind, host_username, expires_at}`. |
+| `POST /share/revoke` | Bearer | Host only: kill a share session and close its relay room at once. |
+| `GET /relay/share?token=<token>` | token | Share frame relay WebSocket (see "Screen & camera share" below). Browser viewers connect without a token, receive-only. |
+| `GET /share/:roomId?p=<pwd>` | — | Browser watch page for a share link (no login; the password is the credential). |
 | `POST /media/upload?kind=image\|video` | Bearer | Chunked upload of an encrypted blob (headers below). |
 | `GET /media/:id` | Bearer / `?token=` | Download once — file + row are deleted immediately after. |
 
@@ -239,11 +244,63 @@ curl -s "$BASE/media/<media_id>?token=$TOKEN" -o photo.enc
 Limits: image 16 MB, video 100 MB (enforced when chunks are
 assembled), max 10 MB per chunk, max 1000 chunks.
 
+### Screen & camera share — built-in relay (v1.3.0)
+
+Screen share and camera share ride this server's own WebSocket
+frame relay (`src/relay.rs`) — there is no LiveKit, no third-party
+SFU, and no per-minute or participant limit. No `LIVEKIT_*`
+environment variables are needed (or read) any more. Both phones
+connect out to this server, so mobile-data ↔ Wi-Fi works with no
+P2P path, no STUN/TURN, and no port forwarding. Calls are
+unaffected: they stay peer-to-peer WebRTC over the `/ws` signal
+relay above.
+
+Flow:
+
+1. The host creates a session (`POST /share/create`) — the server
+   mints a room id + password (only the Argon2id hash is stored)
+   and records who may join.
+2. Host and viewers open `GET /relay/share?token=<app token>` and
+   prove the share password in the first frame (`host` / `join`).
+   The server checks the session exactly like `/share/join`
+   (not revoked, not expired, password hash, invited peer or
+   open link) and answers `ready` with the role and kind.
+3. Media flows as binary frames the server cannot read:
+   `[kind: 1=video, 2=audio][seq u32 BE][nonce 12][AES-256-GCM
+   ciphertext]`. The server prepends a sender-role byte
+   (`0`=host, `1`=viewer) and forwards host frames to every
+   viewer, viewer frames to the host only. Frames over 512 KiB
+   (video) / 64 KiB (audio) are dropped, and a slow viewer drops
+   frames instead of buffering them (bounded queue, latest wins).
+4. `POST /share/revoke` (host Stop) ends the session and closes
+   the relay room at once — viewers get `ended` and their sockets
+   close. The host's relay socket disconnecting ends the room the
+   same way.
+
+End-to-end encryption is client-side: the media key is
+HKDF-SHA256 over the share password (salt = room id,
+info = `tabut-relay-v1`, 32 bytes), and every frame is
+AES-256-GCM with AAD `roomId|kind|seq`. The server never derives
+the key, never decrypts a frame, and never logs a password or a
+frame. The browser viewer (`GET /share/:roomId?p=<pwd>`, validated
+by `GET /share/info`) joins the same relay with no token as a
+receive-only web viewer (`join-web`): it derives the same key with
+WebCrypto, draws the decrypted JPEG frames, and plays the mic
+audio (PCM16LE, 16 kHz mono) through WebAudio. It can never
+publish — the relay drops binary frames from web viewers.
+
+Honest limits: this is a JPEG frame relay, not a WebRTC SFU.
+Expect roughly 5–8 fps, about 1–2 s of latency, and more
+bandwidth than WebRTC's adaptive codecs. In exchange there is no
+cloud minute cap, no API keys to configure, and no third party
+ever sees even the ciphertext routing metadata beyond this
+server.
+
 ## Deploy — Oracle Cloud Always Free VPS (Ubuntu)
 
 Free tier: ARM Ampere A1, 4 OCPU / 24 GB RAM, 200 GB boot volume.
-The server uses a few MB of RAM idle; the whole stack (Axum + later
-LiveKit + coturn) fits easily.
+The server uses a few MB of RAM idle; the whole stack (Axum, share
+relay included) fits easily.
 
 ```bash
 # --- On the VPS (Ubuntu 22.04/24.04, ARM) ---
@@ -385,8 +442,9 @@ buraq-server/
 
 - Real E2EE crypto in the app (Phase 3: Rust crypto core, X3DH +
   Double Ratchet — the server already treats envelopes as opaque).
-- Calls / screen & camera share (Phase 3: WebRTC/LiveKit + coturn on
-  the same VPS; the `/ws` `signal` frame is ready for SDP/ICE).
+- Calls (peer-to-peer WebRTC; the `/ws` `signal` frame carries
+  SDP/ICE). Screen & camera share shipped in v1.3.0 on the
+  built-in relay — see "Screen & camera share" above.
 - Stories (Phase 4: encrypted blobs, 24h expiry — same pattern as
   `/media`, different table).
 - Username change (Phase 4+: 30-day rule; `last_username_change`

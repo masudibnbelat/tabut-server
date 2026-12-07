@@ -4,41 +4,15 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Tabut — Live Share</title>
-    <!-- v1.2.2 — SDK PINNED to 2.15.16 (was floating `@2`): the
-    floating tag served livekit-client 2.26.2 while the app runs
-    Dart livekit_client 2.15.0 — 11 minor versions apart, and
-    2.26.x reworked connect/E2EE-worker behaviour. The viewer
-    hung at "livekit: connecting…" from every client (PC Chrome,
-    PC Firefox, a friend's phone) while the phone joined fine.
-    Pin to the 2.15 generation that matches the app; never float
-    a viewer SDK again. -->
-    <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.15.16/dist/livekit-client.umd.min.js"></script>
+    <!-- v1.3.0 — built-in relay viewer. No external SDK, no CDN:
+    this page joins the server's own /relay/share WebSocket as a
+    receive-only web viewer, derives the E2E key locally with
+    WebCrypto (HKDF-SHA256 over the link password, salt = room
+    id, info = "tabut-relay-v1"), decrypts AES-256-GCM frames
+    in the browser, draws JPEG video into an <img> and plays
+    PCM16LE 16 kHz mono mic audio through WebAudio. The server
+    only forwards ciphertext; it never holds the media key. -->
     <style>
-      /* v0.6.7 LAYOUT CORRECTION — v0.6.6 went too far the other
-      way: object-fit: cover at 100% x 100% stretched/cropped a
-      portrait camera share across a whole wide desktop (user
-      screenshot 2026-12-02 23:41: a hand filling the entire
-      1500px-wide screen). The user did NOT want desktop
-      fullscreen-stretch; he wants MOBILE SIZE — the video shown
-      at the phone's own shape, as large as the viewport allows,
-      with the WHOLE frame visible and nothing cropped or
-      stretched. Rule (pure CSS, the <video> keeps its intrinsic
-      aspect ratio): height = 100vh, width = auto, max-width =
-      100vw. Portrait camera (9:16): full viewport height, narrow
-      width, centred — a tall phone-sized frame on desktop.
-      Landscape screen (16:9): height 100vh would make the width
-      exceed 100vw, so max-width caps it and the height shrinks
-      in proportion — full viewport width, centred vertically.
-      On a phone the same rule gives full width (portrait) or
-      full height (landscape). object-fit: contain is the
-      backstop so no crop is ever possible. The header/LIVE
-      badge + footer overlay the video instead of shrinking it.
-      In true browser fullscreen the same rule applies (100vh =
-      the fullscreen height), so the frame stays phone-sized and
-      centred, never stretched. The OLD bug (pre-0.6.6: stage
-      capped at 420px / 72vh, a tiny strip in a huge black page)
-      is NOT back: the video is always as large as the viewport
-      allows in one dimension. */
       * { box-sizing: border-box; margin: 0; padding: 0; }
       html, body { height: 100%; }
       body {
@@ -69,17 +43,16 @@
         display: none;
       }
       .badge.on { display: inline-block; }
-      .fsbtn {
+      .hbtn {
         background: rgba(0,0,0,.45); color: #fff; border: 1px solid rgba(255,255,255,.35);
         border-radius: 999px; padding: 7px 13px; font-size: 14px; font-weight: 600;
         cursor: pointer; backdrop-filter: blur(4px);
       }
-      .fsbtn:hover { background: rgba(0,0,0,.65); }
-      /* v1.0.6 — MIC FIX: browsers block audible autoplay until a
-      tap. The old code only surfaced the unblock button inside
-      the microphone-only panel, so a screen/camera share played
-      video with permanently silent audio. This button appears
-      for every kind when audio.play() is rejected. */
+      .hbtn:hover { background: rgba(0,0,0,.65); }
+      .hbtn.on { background: #2C6BED; border-color: #2C6BED; }
+      /* Browsers block audible autoplay until a tap: this button
+      appears when audio arrives while the AudioContext is still
+      suspended, and resumes it. */
       .taplisten {
         position: fixed; top: calc(70px + env(safe-area-inset-top, 0px));
         left: 50%; transform: translateX(-50%); z-index: 11;
@@ -88,767 +61,406 @@
         display: none; box-shadow: 0 4px 16px rgba(0,0,0,.5);
       }
       .taplisten.on { display: inline-block; }
-      /* v1.0.6 — TWO-WAY viewer: publish my camera/mic back to the
-      sharer (off by default). Bottom bar with the two toggles
-      and my own small camera preview. */
-      .vbar {
-        position: fixed; left: 50%; bottom: calc(56px + env(safe-area-inset-bottom, 0px));
-        transform: translateX(-50%); z-index: 11;
-        display: flex; align-items: center; gap: 8px;
-        background: rgba(0,0,0,.55); border: 1px solid rgba(255,255,255,.25);
-        border-radius: 999px; padding: 6px 8px; backdrop-filter: blur(4px);
-      }
-      .vbar video {
-        width: 64px; height: 48px; object-fit: cover; border-radius: 8px;
-        background: #000; display: none; margin: 0;
-      }
-      .vbar video.on { display: block; }
-      .vbtn {
-        background: rgba(255,255,255,.12); color: #fff; border: 1px solid rgba(255,255,255,.3);
-        border-radius: 999px; padding: 8px 14px; font-size: 14px; font-weight: 600; cursor: pointer;
-      }
-      .vbtn.on { background: #2C6BED; border-color: #2C6BED; }
-      main {
-        position: fixed; inset: 0; width: 100%; height: 100%;
-      }
+      main { position: fixed; inset: 0; width: 100%; height: 100%; }
       .stage {
         position: absolute; inset: 0; width: 100%; height: 100%;
         background: #000; overflow: hidden;
         display: flex; align-items: center; justify-content: center;
       }
-      video {
-        /* v0.6.7: mobile-size, whole frame visible, never cropped
-        or stretched — see the comment at the top of this file. */
-        width: auto; height: 100vh; height: 100dvh;
-        max-width: 100vw; max-height: 100vh; max-height: 100dvh;
-        object-fit: contain; background: #000;
-        display: block; margin: 0 auto;
+      /* Mobile-size rule (kept from the old viewer): the frame
+      shows at the phone's own shape, as large as the viewport
+      allows, whole frame visible — never cropped or stretched.
+      height = 100dvh, width auto, capped by max-width 100vw. */
+      img#frame {
+        height: 100vh; height: 100dvh; width: auto; max-width: 100vw;
+        object-fit: contain; display: none; background: #000;
       }
-      .center {
-        position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column;
-        align-items: center; justify-content: center; gap: 12px;
-        text-align: center; padding: 24px; color: #cfd3d8; background: #111214;
+      img#frame.on { display: block; }
+      .panel {
+        position: absolute; inset: 0; z-index: 5;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 14px; padding: 24px; text-align: center;
+        background: rgba(0,0,0,.55);
       }
-      .center .big { font-size: 17px; font-weight: 600; color: #fff; }
-      .center .small { font-size: 14px; color: #9aa0a6; max-width: 420px; line-height: 1.5; }
-      .spin {
-        width: 34px; height: 34px; border-radius: 50%;
-        border: 3px solid #2C6BED; border-top-color: transparent;
-        animation: spin 1s linear infinite;
-      }
-      @keyframes spin { to { transform: rotate(360deg); } }
-      .center button {
-        background: #2C6BED; color: #fff; border: 0; border-radius: 999px;
-        padding: 11px 22px; font-size: 15px; font-weight: 600; cursor: pointer;
-      }
-      .center button:hover { background: #1f56c4; }
-      /* v0.6.16 MICROPHONE SHARE — audio-only viewer: no <video>,
-      a listening panel instead (pulsing mic rings + a live level
-      meter driven by an AnalyserNode when available; if analysis
-      is unavailable the rings keep pulsing and the meter stays
-      flat — a static "Listening…" state, never an error). The
-      video CSS above is untouched; screen/camera sessions never
-      show this panel. */
-      .micstage {
-        position: absolute; inset: 0; z-index: 2; display: none;
-        flex-direction: column; align-items: center; justify-content: center;
-        gap: 22px; text-align: center; padding: 24px; background: #111214;
-      }
-      .micstage.on { display: flex; }
-      .micring {
-        position: relative; width: 110px; height: 110px;
-        display: flex; align-items: center; justify-content: center;
-      }
-      .micring::before, .micring::after {
-        content: ""; position: absolute; inset: 0; border-radius: 50%;
-        border: 2px solid rgba(44,107,237,.55);
-        animation: micpulse 2s ease-out infinite;
-      }
-      .micring::after { animation-delay: 1s; }
-      @keyframes micpulse {
-        0% { transform: scale(.85); opacity: 1; }
-        100% { transform: scale(1.55); opacity: 0; }
-      }
-      .micdisc {
-        width: 84px; height: 84px; border-radius: 50%;
-        background: #2C6BED; display: flex; align-items: center; justify-content: center;
-      }
-      .micdisc svg { width: 40px; height: 40px; }
-      .meter { display: flex; align-items: flex-end; gap: 4px; height: 36px; }
-      .meter i {
-        width: 5px; height: 6px; border-radius: 3px; background: #2C6BED;
-        transition: height .08s linear;
-      }
-      .micstage .big { font-size: 17px; font-weight: 600; color: #fff; }
-      .micstage .small { font-size: 14px; color: #9aa0a6; max-width: 420px; line-height: 1.5; }
-      .listenbtn {
+      .panel.hidden { display: none; }
+      .panel .big { font-size: 21px; font-weight: 700; }
+      .panel .small { font-size: 15px; color: #d6d9dd; max-width: 420px; line-height: 1.45; }
+      .panel .reconnect {
         background: #2C6BED; color: #fff; border: 0; border-radius: 999px;
         padding: 11px 22px; font-size: 15px; font-weight: 600; cursor: pointer;
         display: none;
       }
-      .listenbtn.on { display: inline-block; }
-      .listenbtn:hover { background: #1f56c4; }
+      .panel .reconnect.on { display: inline-block; }
+      .spinner {
+        width: 34px; height: 34px; border-radius: 50%;
+        border: 3px solid rgba(255,255,255,.25); border-top-color: #fff;
+        animation: spin 0.9s linear infinite;
+      }
+      .spinner.hidden { display: none; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      .camoff {
+        position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%);
+        z-index: 6; background: rgba(0,0,0,.65); border: 1px solid rgba(255,255,255,.3);
+        border-radius: 999px; padding: 10px 18px; font-size: 15px; font-weight: 600;
+        display: none; backdrop-filter: blur(4px);
+      }
+      .camoff.on { display: block; }
       footer {
         position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
-        padding: 12px 18px calc(14px + env(safe-area-inset-bottom, 0px)); text-align: center;
-        color: #d6d9dd; font-size: 13px; text-shadow: 0 1px 4px rgba(0,0,0,.8);
-        background: linear-gradient(to top, rgba(0,0,0,.55), rgba(0,0,0,0));
-        pointer-events: none;
+        display: flex; align-items: center; gap: 10px;
+        padding: 12px 18px calc(12px + env(safe-area-inset-bottom, 0px));
+        background: linear-gradient(to top, rgba(0,0,0,.65), rgba(0,0,0,0));
+        font-size: 13px; color: #d6d9dd; pointer-events: none;
       }
-      footer b { color: #fff; font-weight: 600; }
+      footer .chip {
+        background: rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.25);
+        border-radius: 999px; padding: 4px 10px; display: none;
+      }
+      footer .chip.on { display: inline-block; }
     </style>
   </head>
   <body>
     <header>
-      <div class="logo">t</div>
+      <div class="logo">T</div>
       <h1>Tabut</h1>
       <span class="kind" id="kindLabel">Live share</span>
       <div class="spacer"></div>
-      <span class="badge" id="liveBadge">● LIVE</span>
-      <!-- v0.6.17/0.6.18 — MUTE (all shares now, shown once the
-      kind is known): the link viewer had no way to silence the
-      audio. Toggles the <audio> element's muted flag; the label
-      follows the real state. v0.6.18: screen AND camera shares
-      carry a mic track too (off by default), so the button is
-      shown for every kind. -->
-      <button class="fsbtn" id="muteBtn" type="button" title="Mute / unmute" style="display:none">🔊 Sound on</button>
-      <button class="fsbtn" id="fsBtn" type="button" title="Fullscreen">⛶ Fullscreen</button>
+      <span class="badge" id="liveBadge">LIVE</span>
+      <button class="hbtn" id="muteBtn" type="button">Mute</button>
+      <button class="hbtn" id="fsBtn" type="button">Fullscreen</button>
     </header>
+    <button class="taplisten" id="tapListen" type="button">Tap to listen</button>
     <main>
-      <div class="stage" id="stage">
-        <video id="video" autoplay muted playsinline></video>
-        <audio id="audio" autoplay></audio>
-        <div class="micstage" id="micStage">
-          <div class="micring">
-            <div class="micdisc">
-              <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
-            </div>
-          </div>
-          <div class="meter" id="meter"></div>
-          <div class="big">Listening…</div>
-          <div class="small">Live audio from the sharer.</div>
-          <!-- v0.6.17 — MUTE on the listening panel too (same toggle
-          as the header button): a viewer on a phone should not
-          have to reach the top bar to silence the audio. -->
-          <button class="listenbtn" id="micMuteBtn" type="button" style="display:none">🔊 Mute</button>
-          <button class="listenbtn" id="listenBtn" type="button">Tap to listen</button>
+      <div class="stage">
+        <img id="frame" alt="Live shared screen">
+        <div class="camoff" id="camOff">Host camera is off</div>
+        <div class="panel" id="panel">
+          <div class="spinner" id="spinner"></div>
+          <div class="big" id="panelTitle">Connecting…</div>
+          <div class="small" id="panelText">Opening the live share.</div>
+          <button class="reconnect" id="reconnectBtn" type="button">Reconnect</button>
         </div>
-        <div class="center" id="center">
-          <div class="spin" id="spinner"></div>
-          <div class="big" id="centerTitle">Connecting…</div>
-          <div class="small" id="centerText">Joining the live share.</div>
-          <!-- v1.1.9 — DIAGNOSTICS: one live status line naming the
-          hop (info / token / LiveKit / people / tracks), so a
-          screenshot of this page settles which side failed
-          instead of hiding behind "Waiting for the sharer…". -->
-          <div class="small" id="diagLine" style="font-family:monospace;font-size:12px;word-break:break-all;max-width:520px;"></div>
-        </div>
-      </div>
-      <!-- v1.0.6 — MIC FIX: tap-to-listen for every kind (see CSS). -->
-      <button class="taplisten" id="tapListen" type="button">🔊 Tap to listen</button>
-      <!-- v1.0.6 — TWO-WAY viewer: my camera/mic back to the sharer. -->
-      <div class="vbar" id="viewerBar" style="display:none">
-        <video id="localVideo" muted playsinline></video>
-        <button class="vbtn" id="camBtn" type="button">📷 Camera off</button>
-        <button class="vbtn" id="micBtn" type="button">🎙 Mic off</button>
       </div>
     </main>
-    <footer id="footer">Shared live on Tabut — no app needed to watch.</footer>
-
+    <footer>
+      <span id="statusLine">Connecting…</span>
+      <span class="chip" id="micChip">Host mic off</span>
+    </footer>
     <script>
-      (function () {
-        "use strict";
-        var parts = window.location.pathname.split("/").filter(Boolean);
-        var room = parts.length ? decodeURIComponent(parts[parts.length - 1]) : "";
-        var qs = new URLSearchParams(window.location.search);
-        var pwd = qs.get("p") || qs.get("pwd") || "";
-        var video = document.getElementById("video");
-        var audio = document.getElementById("audio");
-        var micStage = document.getElementById("micStage");
-        var meter = document.getElementById("meter");
-        var listenBtn = document.getElementById("listenBtn");
-        var tapListen = document.getElementById("tapListen");
-        var viewerBar = document.getElementById("viewerBar");
-        var localVideo = document.getElementById("localVideo");
-        var camBtn = document.getElementById("camBtn");
-        var micBtn = document.getElementById("micBtn");
-        var isMic = false; // v0.6.16: kind "microphone" — audio only, no video
-        var center = document.getElementById("center");
-        var spinner = document.getElementById("spinner");
-        var centerTitle = document.getElementById("centerTitle");
-        var centerText = document.getElementById("centerText");
-        var liveBadge = document.getElementById("liveBadge");
-        var kindLabel = document.getElementById("kindLabel");
-        var footer = document.getElementById("footer");
-        var fsBtn = document.getElementById("fsBtn");
-        var muteBtn = document.getElementById("muteBtn");
-        var micMuteBtn = document.getElementById("micMuteBtn");
+      "use strict";
+      var enc = new TextEncoder();
+      var room = decodeURIComponent((location.pathname.split("/").filter(Boolean).pop() || ""));
+      var params = new URLSearchParams(location.search);
+      var password = params.get("p") || params.get("pwd") || "";
 
-        // v0.6.17/0.6.18 — MUTE for link viewers: the viewer had
-        // no mute button at all. One toggle for both buttons (header
-        // + listening panel); the labels always show the real
-        // audio.muted state. v0.6.18: both video kinds carry audio
-        // too, so the header button is shown for every kind.
-        function updateMuteButtons() {
-          var label = audio.muted ? "🔇 Muted" : "🔊 Sound on";
-          muteBtn.textContent = label;
-          micMuteBtn.textContent = audio.muted ? "🔇 Unmute" : "🔊 Mute";
-        }
-        function toggleMute() {
-          audio.muted = !audio.muted;
-          updateMuteButtons();
-        }
-        muteBtn.addEventListener("click", toggleMute);
-        micMuteBtn.addEventListener("click", toggleMute);
+      var els = {
+        kind: document.getElementById("kindLabel"),
+        badge: document.getElementById("liveBadge"),
+        frame: document.getElementById("frame"),
+        panel: document.getElementById("panel"),
+        spinner: document.getElementById("spinner"),
+        panelTitle: document.getElementById("panelTitle"),
+        panelText: document.getElementById("panelText"),
+        reconnect: document.getElementById("reconnectBtn"),
+        status: document.getElementById("statusLine"),
+        micChip: document.getElementById("micChip"),
+        camOff: document.getElementById("camOff"),
+        mute: document.getElementById("muteBtn"),
+        fs: document.getElementById("fsBtn"),
+        tapListen: document.getElementById("tapListen")
+      };
 
-        // v1.0.6 — MIC FIX: audible autoplay needs a user gesture.
-        // tryPlayAudio shows the tap-to-listen button (every kind)
-        // when play() is rejected, and any first tap on the page
-        // retries the play — the old code only unblocked audio inside
-        // the microphone-only panel.
-        function showTapListen() { tapListen.classList.add("on"); }
-        function hideTapListen() { tapListen.classList.remove("on"); }
-        // v1.0.7 — MIC FIX, second round: play() on a stream whose
-        // audio track is disabled/muted RESOLVES (playing silence),
-        // so no button appeared and nothing re-checked — the viewer
-        // sat on a "playing" element hearing nothing. And the old
-        // one-time pointerdown removed itself after the FIRST tap
-        // even when no audio track existed yet, consuming the only
-        // fallback. Now: after play(), a delayed check shows the
-        // button whenever the audio track exists but the element is
-        // still paused; the pointerdown unblock stays until audio is
-        // actually playing.
-        var audioPlayCheckTimer = null;
-        function checkAudioPlaying() {
-          audioPlayCheckTimer = null;
-          if (!audio.srcObject || ended) return;
-          if (audio.paused) {
-            if (isMic) listenBtn.classList.add("on");
-            showTapListen();
-          } else {
-            hideTapListen();
-          }
-        }
-        function tryPlayAudio() {
-          if (!audio.srcObject) return;
-          var p = audio.play();
-          if (p && p.then) {
-            p.then(function () { hideTapListen(); }).catch(function () {
-              if (isMic) listenBtn.classList.add("on");
-              showTapListen();
-            });
-          }
-          // play() can resolve while the element is still paused
-          // (disabled/muted track): re-check after the browser
-          // settles, and show the button then.
-          if (audioPlayCheckTimer) clearTimeout(audioPlayCheckTimer);
-          audioPlayCheckTimer = setTimeout(checkAudioPlaying, 600);
-        }
-        tapListen.addEventListener("click", function () { tryPlayAudio(); });
-        document.addEventListener("pointerdown", function onPageTap() {
-          tryPlayAudio();
-          // Stay subscribed until audio is actually playing — the
-          // first tap may arrive before any audio track exists.
-          if (audio.srcObject && !audio.paused) {
-            document.removeEventListener("pointerdown", onPageTap);
-          }
-        });
-        // Returning to a backgrounded tab re-pauses audio in some
-        // browsers — retry the play on visibility.
-        document.addEventListener("visibilitychange", function () {
-          if (!document.hidden) tryPlayAudio();
-        });
+      var ws = null;
+      var key = null;
+      var kindName = "screen";
+      var hostName = "";
+      var finished = false;       // ended or fatal error shown
+      var gotFrame = false;
+      var currentUrl = null;      // object URL of the shown JPEG
+      var videoBusy = false;
+      var pendingVideo = null;    // latest frame waiting to decrypt
+      var audioChain = Promise.resolve();
+      var audioCtx = null;
+      var gainNode = null;
+      var nextAudioTime = 0;
+      var muted = false;
+      var decryptFails = 0;
+      // Which AAD spelling decrypted successfully, per frame kind
+      // (0 = numeric kind "1"/"2", 1 = name "video"/"audio").
+      // The protocol writes the AAD as "roomId|kind|seq"; trying
+      // the numeric spelling first and remembering what worked
+      // keeps this page compatible either way.
+      var aadStyle = { 1: 0, 2: 0 };
 
-        // v1.1.2 — LIVEKIT ENGINE: the share rides LiveKit Cloud (an
-        // SFU) now, not peer-to-peer WebRTC. The app host publishes to
-        // a LiveKit room; this page joins the same room as a viewer.
-        // E2EE is ON: the shared key is the link password itself
-        // (ExternalE2EEKeyProvider.setSharedKey), so even LiveKit
-        // cannot decrypt the media. The LiveKit JS client loads from
-        // the jsdelivr CDN (script tag in <head>); without it the page
-        // cannot play and says so plainly. The token comes from
-        // GET /livekit/web-token (password in the query, same as
-        // /share/info — no login needed, the password is the only
-        // credential). No signalling socket any more: LiveKit handles
-        // connect + reconnect internally.
-        var lkRoom = null, hostUsername = "";
-        // v1.1.9 — DIAGNOSTICS (see the #diagLine element): the page
-        // used to show only "Waiting for the sharer…" while the real
-        // failure (bad link, token refused, LiveKit unreachable,
-        // empty room) stayed invisible. updateDiag() writes the live
-        // hop state into that line and console.log, so one screenshot
-        // names the failing hop.
-        var diag = { info: "…", token: "…", livekit: "…", room: "", people: 0, tracks: "none", end: "" };
-        var diagLine = document.getElementById("diagLine");
-        function updateDiag() {
-          if (!diagLine) return;
-          var s = "info: " + diag.info + " · token: " + diag.token +
-            " · livekit: " + diag.livekit + " · people: " + diag.people +
-            " · tracks: " + diag.tracks;
-          if (diag.room) s += " · room: " + diag.room;
-          if (diag.end) s += " · end: " + diag.end;
-          diagLine.textContent = s;
-          try { console.log("[tabut-share] " + s); } catch (e) {}
-        }
-        function refreshPeople() {
-          try { diag.people = lkRoom ? lkRoom.remoteParticipants.size : 0; } catch (e) {}
-          updateDiag();
-        }
-        var trackSeen = false, ended = false, watchTimer = null;
-        var reconnectTimer = null, reconnectAttempts = 0;
-        var audioCtx = null, analyser = null, meterRaf = null, meterStarted = false;
-        var meterBars = [];
-        var localCamPub = null;
-        var camOn = false, micOn = false;
+      function setStatus(text) { els.status.textContent = text; }
+      function showPanel(title, text, spinning, canReconnect) {
+        els.panelTitle.textContent = title;
+        els.panelText.textContent = text;
+        els.spinner.className = "spinner" + (spinning ? "" : " hidden");
+        els.reconnect.className = "reconnect" + (canReconnect ? " on" : "");
+        els.panel.className = "panel";
+      }
+      function hidePanel() { els.panel.className = "panel hidden"; }
+      function showEnded(message) {
+        finished = true;
+        els.badge.className = "badge";
+        showPanel("Share ended", message || "The host stopped sharing.", false, false);
+        setStatus("Share ended");
+        stopAudio();
+        if (ws) { try { ws.close(); } catch (e) {} }
+      }
+      function showError(message) {
+        finished = true;
+        els.badge.className = "badge";
+        showPanel("Could not open this share", message, false, true);
+        setStatus("Error");
+        stopAudio();
+      }
 
-        // v0.6.16: level-meter bars (24). Built once; the AnalyserNode
-        // drives their heights when available, otherwise they stay flat
-        // and the pulsing rings are the whole "listening" UI.
-        (function buildMeter() {
-          for (var i = 0; i < 24; i++) {
-            var bar = document.createElement("i");
-            meter.appendChild(bar);
-            meterBars.push(bar);
-          }
-        })();
+      els.reconnect.addEventListener("click", function () { location.reload(); });
+      els.fs.addEventListener("click", function () {
+        if (document.fullscreenElement) { document.exitFullscreen(); }
+        else if (document.documentElement.requestFullscreen) { document.documentElement.requestFullscreen(); }
+      });
+      els.mute.addEventListener("click", function () {
+        muted = !muted;
+        els.mute.textContent = muted ? "Unmute" : "Mute";
+        els.mute.className = "hbtn" + (muted ? " on" : "");
+        if (gainNode) gainNode.gain.value = muted ? 0 : 1;
+        if (!muted) resumeAudio();
+      });
+      els.tapListen.addEventListener("click", resumeAudio);
 
-        function startMeter() {
-          if (meterStarted) return;
-          meterStarted = true;
+      function resumeAudio() {
+        if (audioCtx && audioCtx.state === "suspended") {
+          audioCtx.resume().then(function () { els.tapListen.className = "taplisten"; });
+        } else {
+          els.tapListen.className = "taplisten";
+        }
+      }
+      function stopAudio() {
+        els.tapListen.className = "taplisten";
+        if (audioCtx) { audioCtx.suspend().catch(function () {}); }
+      }
+      function ensureAudio() {
+        if (audioCtx) return true;
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return false;
+        audioCtx = new AC();
+        gainNode = audioCtx.createGain();
+        gainNode.gain.value = muted ? 0 : 1;
+        gainNode.connect(audioCtx.destination);
+        nextAudioTime = 0;
+        if (audioCtx.state === "suspended") els.tapListen.className = "taplisten on";
+        return true;
+      }
+
+      function aadFor(kindByte, seq, style) {
+        var kindPart = style === 0 ? String(kindByte) : (kindByte === 1 ? "video" : "audio");
+        return enc.encode(room + "|" + kindPart + "|" + seq);
+      }
+      async function decryptFrame(kindByte, seq, nonce, ciphertext) {
+        var first = aadStyle[kindByte] || 0;
+        var styles = [first, 1 - first];
+        for (var i = 0; i < styles.length; i++) {
           try {
-            var AC = window.AudioContext || window.webkitAudioContext;
-            if (!AC) return; // no Web Audio — static fallback (rings pulse)
-            audioCtx = new AC();
-            var src = audioCtx.createMediaElementSource(audio);
-            analyser = audioCtx.createAnalyser();
-            analyser.fftSize = 64;
-            src.connect(analyser);
-            analyser.connect(audioCtx.destination);
-            var data = new Uint8Array(analyser.frequencyBinCount);
-            var tick = function () {
-              if (ended || !analyser) return;
-              analyser.getByteFrequencyData(data);
-              for (var j = 0; j < meterBars.length; j++) {
-                var v = data[Math.floor(j * data.length / meterBars.length)] || 0;
-                meterBars[j].style.height = (4 + (v / 255) * 32) + "px";
-              }
-              meterRaf = requestAnimationFrame(tick);
-            };
-            tick();
-          } catch (e) {
-            // Analyser unavailable — the pulsing rings are the fallback.
+            var plain = await crypto.subtle.decrypt(
+              { name: "AES-GCM", iv: nonce, additionalData: aadFor(kindByte, seq, styles[i]) },
+              key, ciphertext);
+            aadStyle[kindByte] = styles[i];
+            return plain;
+          } catch (e) { /* try the other AAD spelling */ }
+        }
+        return null;
+      }
+
+      function parseFrame(buffer) {
+        var view = new Uint8Array(buffer);
+        // [role u8][kind u8][seq u32 BE][nonce 12][ciphertext]
+        if (view.length < 1 + 1 + 4 + 12 + 16) return null;
+        if (view[0] !== 0) return null; // web viewers only ever get host frames
+        var kindByte = view[1];
+        if (kindByte !== 1 && kindByte !== 2) return null;
+        var seq = new DataView(buffer).getUint32(2, false);
+        return {
+          kind: kindByte,
+          seq: seq,
+          nonce: view.slice(6, 18),
+          ciphertext: view.slice(18)
+        };
+      }
+
+      async function showVideoFrame(frame) {
+        var plain = await decryptFrame(frame.kind, frame.seq, frame.nonce, frame.ciphertext);
+        if (!plain) { noteDecryptFail(); return; }
+        var blob = new Blob([plain], { type: "image/jpeg" });
+        var url = URL.createObjectURL(blob);
+        var old = currentUrl;
+        currentUrl = url;
+        els.frame.onload = function () { if (old) URL.revokeObjectURL(old); };
+        els.frame.src = url;
+        els.frame.className = "on";
+        if (!gotFrame) {
+          gotFrame = true;
+          hidePanel();
+          els.badge.className = "badge on";
+          setStatus(hostName ? "Watching " + hostName : "Live");
+        }
+      }
+      function queueVideo(frame) {
+        // Latest wins: while one frame decrypts, only the newest
+        // waiting frame is kept — the picture never falls behind.
+        if (videoBusy) { pendingVideo = frame; return; }
+        videoBusy = true;
+        showVideoFrame(frame).then(function () {
+          videoBusy = false;
+          if (pendingVideo) {
+            var next = pendingVideo;
+            pendingVideo = null;
+            queueVideo(next);
           }
-        }
-        function stopMeter() {
-          if (meterRaf) cancelAnimationFrame(meterRaf);
-          meterRaf = null;
-          if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
-          analyser = null;
-        }
-
-        // Browsers may block audible autoplay until a tap: the button
-        // only appears when play() is actually rejected.
-        listenBtn.addEventListener("click", function () {
-          if (audioCtx && audioCtx.resume) audioCtx.resume().catch(function () {});
-          listenBtn.classList.remove("on");
-          tryPlayAudio();
         });
+      }
 
-        // Fullscreen (v0.6.7): the button AND double-tap on the video.
-        // Fullscreen only hides the browser chrome — the video keeps
-        // the same contain rule (phone-sized frame, centred, whole
-        // frame visible), it is NOT stretched to fill a wide screen.
-        function toggleFullscreen() {
-          try {
-            if (document.fullscreenElement) {
-              document.exitFullscreen().catch(function () {});
-            } else {
-              document.documentElement.requestFullscreen().catch(function () {});
-            }
-          } catch (e) {}
+      async function playAudioFrame(frame) {
+        var plain = await decryptFrame(frame.kind, frame.seq, frame.nonce, frame.ciphertext);
+        if (!plain) { noteDecryptFail(); return; }
+        if (!ensureAudio()) return;
+        var bytes = new Uint8Array(plain);
+        var count = Math.floor(bytes.length / 2);
+        if (count === 0) return;
+        var dv = new DataView(plain);
+        // createBuffer at 16000 Hz: the browser resamples to the
+        // context rate on playback, so no manual conversion.
+        var buffer = audioCtx.createBuffer(1, count, 16000);
+        var channel = buffer.getChannelData(0);
+        for (var i = 0; i < count; i++) {
+          channel[i] = dv.getInt16(i * 2, true) / 32768;
         }
-        fsBtn.addEventListener("click", toggleFullscreen);
-        video.addEventListener("dblclick", toggleFullscreen);
-        document.addEventListener("fullscreenchange", function () {
-          fsBtn.textContent = document.fullscreenElement ? "⛶ Exit fullscreen" : "⛶ Fullscreen";
-        });
+        var now = audioCtx.currentTime;
+        // Simple jitter queue: schedule back-to-back, but if we
+        // are ever more than ~0.6 s ahead (a burst after a stall)
+        // drop the backlog and resync near "now".
+        if (nextAudioTime < now + 0.05 || nextAudioTime > now + 0.6) {
+          nextAudioTime = now + 0.05;
+        }
+        var src = audioCtx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(gainNode);
+        src.start(nextAudioTime);
+        nextAudioTime += buffer.duration;
+      }
+      function noteDecryptFail() {
+        decryptFails++;
+        if (!gotFrame && decryptFails === 30) {
+          setStatus("Receiving frames, but decryption is failing — check the link");
+        }
+      }
 
-        function showState(title, text, spin) {
-          center.style.display = "flex";
-          centerTitle.textContent = title;
-          centerText.textContent = text || "";
-          spinner.style.display = spin ? "block" : "none";
-          liveBadge.classList.remove("on");
+      function handleBinary(buffer) {
+        if (finished || !key) return;
+        var frame = parseFrame(buffer);
+        if (!frame) return;
+        if (frame.kind === 1) {
+          queueVideo(frame);
+        } else {
+          // Audio decrypts in arrival order on a promise chain,
+          // so chunks never play out of sequence.
+          audioChain = audioChain.then(function () { return playAudioFrame(frame); });
         }
-        function showVideo() {
-          center.style.display = "none";
-          liveBadge.classList.add("on");
-        }
-        // v0.6.16: microphone sessions show the listening panel, not video.
-        function showAudio() {
-          center.style.display = "none";
-          liveBadge.classList.add("on");
-          video.style.display = "none";
-          micStage.classList.add("on");
-          startMeter();
-        }
-        function showEnded(title, text) {
-          if (ended) return;
-          ended = true;
-          diag.end = title; updateDiag();
-          if (watchTimer) clearTimeout(watchTimer);
-          if (reconnectTimer) clearTimeout(reconnectTimer);
-          // v1.1.2: leave the LiveKit room (disconnect stops our
-          // published camera/mic too). A frozen last frame is the bug
-          // — clearing srcObject is what actually removes it.
-          if (lkRoom) { try { lkRoom.disconnect(); } catch (e) {} lkRoom = null; }
-          video.srcObject = null;
-          video.load();
-          audio.srcObject = null;
-          audio.load();
-          localVideo.srcObject = null;
-          micStage.classList.remove("on");
-          muteBtn.style.display = "none";
-          stopMeter();
-          showState(title, text, false);
-          var oldBtn = center.querySelector("button");
-          if (oldBtn) oldBtn.remove();
-          var btn = document.createElement("button");
-          btn.textContent = "Try again";
-          btn.onclick = function () { window.location.reload(); };
-          center.appendChild(btn);
-        }
+      }
 
-        // v1.0.7 — AUTO-RECONNECT: "Reconnecting…" state (spinner +
-        // text, NOT the end state) while LiveKit reconnects or the
-        // page re-joins. The stream resuming (showVideo/showAudio)
-        // hides it again.
-        function showReconnecting() {
-          if (ended) return;
-          showState("Reconnecting…", "Your network changed — the share will resume when it comes back.", true);
-          hideTapListen();
+      function handleText(text) {
+        var msg;
+        try { msg = JSON.parse(text); } catch (e) { return; }
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "ready") {
+          kindName = msg.kind === "camera" ? "camera" : "screen";
+          hostName = msg.host_username || hostName;
+          els.kind.textContent = kindName === "camera" ? "Camera share" : "Screen share";
+          showPanel("Waiting for the host…",
+            (hostName ? hostName + " " : "The host ") + "has not started sending yet. This page updates by itself.",
+            true, false);
+          setStatus("Connected — waiting for frames");
+        } else if (msg.type === "error") {
+          showError(msg.message || "The share could not be opened.");
+        } else if (msg.type === "ended") {
+          showEnded(msg.message);
+        } else if (msg.type === "peer-media") {
+          els.camOff.className = "camoff" + (msg.video ? "" : " on");
+          els.micChip.className = "chip" + (msg.mic ? "" : " on");
         }
-        function hideReconnecting() {
-          if (ended) return;
-          if (!trackSeen) return;
-          if (isMic) showAudio();
-          else showVideo();
-        }
+      }
 
-        // v1.2.1 — arm the "no track" timer only once connected (see
-        // connect()): while the viewer is still joining, a slow link
-        // must never be mistaken for an offline sharer.
-        function armWatchTimer() {
-          if (watchTimer) clearTimeout(watchTimer);
-          watchTimer = setTimeout(function () {
-            if (!trackSeen) {
-              diag.end = "no track in 30s"; updateDiag();
-              showEnded("The sharer is offline.", "They may have stopped sharing or closed the app.");
-            }
-          }, 30000);
-        }
+      async function deriveKey() {
+        var base = await crypto.subtle.importKey(
+          "raw", enc.encode(password), "HKDF", false, ["deriveKey"]);
+        return crypto.subtle.deriveKey(
+          { name: "HKDF", hash: "SHA-256", salt: enc.encode(room), info: enc.encode("tabut-relay-v1") },
+          base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+      }
 
-        // v1.0.7 — AUTO-RECONNECT: full re-join (fresh token + fresh
-        // room) when LiveKit's own reconnect gives up. Backoff 1.5 s,
-        // 3 s, 6 s, 10 s, … capped at ~12 attempts; a real end (host
-        // stopped / link invalid) stops the loop — showEnded already
-        // fired on those paths.
-        function scheduleRejoin() {
-          if (ended) return;
-          if (reconnectAttempts >= 12) {
-            showEnded("Share ended.", "The connection could not be restored. Try the link again.");
+      function connect() {
+        var proto = location.protocol === "https:" ? "wss:" : "ws:";
+        ws = new WebSocket(proto + "//" + location.host + "/relay/share");
+        ws.binaryType = "arraybuffer";
+        ws.onopen = function () {
+          ws.send(JSON.stringify({ type: "join-web", room_id: room, password: password }));
+        };
+        ws.onmessage = function (event) {
+          if (typeof event.data === "string") handleText(event.data);
+          else handleBinary(event.data);
+        };
+        ws.onclose = function () {
+          if (!finished) {
+            finished = true;
+            els.badge.className = "badge";
+            showPanel("Connection lost", "The live connection closed. Reconnect to keep watching.", false, true);
+            setStatus("Disconnected");
+            stopAudio();
+          }
+        };
+        ws.onerror = function () { setStatus("Connection problem…"); };
+      }
+
+      async function init() {
+        if (!room || !password) {
+          showError("This share link is incomplete. Ask the host to send the full link again.");
+          return;
+        }
+        if (!window.crypto || !crypto.subtle) {
+          showError("This browser cannot decrypt the share (WebCrypto is unavailable — open the link over HTTPS).");
+          return;
+        }
+        showPanel("Connecting…", "Checking the share link.", true, false);
+        try {
+          var resp = await fetch("/share/info?room=" + encodeURIComponent(room) +
+            "&p=" + encodeURIComponent(password));
+          if (!resp.ok) {
+            var body = {};
+            try { body = await resp.json(); } catch (e) {}
+            showError(body.error || "This share link is invalid or has expired.");
             return;
           }
-          var delay = Math.min(1500 * Math.pow(2, reconnectAttempts), 10000);
-          reconnectAttempts++;
-          showReconnecting();
-          reconnectTimer = setTimeout(function () {
-            if (ended) return;
-            connect();
-          }, delay);
+          var info = await resp.json();
+          kindName = info.kind === "camera" ? "camera" : "screen";
+          hostName = info.host_username || "";
+          els.kind.textContent = kindName === "camera" ? "Camera share" : "Screen share";
+        } catch (e) {
+          showError("Could not reach the server. Check your connection and reconnect.");
+          return;
         }
-
-        function onTrackSubscribed(track, publication, participant) {
-          if (ended) return;
-          diag.tracks = (diag.tracks === "none" ? "" : diag.tracks + "+") + track.kind;
-          refreshPeople();
-          if (track.kind === LivekitClient.Track.Kind.Video) {
-            trackSeen = true;
-            if (watchTimer) clearTimeout(watchTimer);
-            track.attach(video);
-            video.play().catch(function () {});
-            showVideo();
-          } else if (track.kind === LivekitClient.Track.Kind.Audio) {
-                     trackSeen = true;
-                     if (watchTimer) clearTimeout(watchTimer);
-                     track.attach(audio);
-                     // v0.6.18: an audio track goes to the <audio> element
-                     // only — the listening panel is for microphone sessions
-                     // alone, or a mic track arriving mid-share would hide the
-                     // video. Video behaviour is unchanged.
-                     if (isMic) showAudio();
-                     // v1.0.6: tryPlayAudio shows the tap-to-listen button
-                     // for every kind when the browser blocks autoplay.
-                     tryPlayAudio();
-                     }
-                     }
-                     function onTrackUnsubscribed(track) {
-                     try { track.detach(); } catch (e) {}
-                     }
-
-                     // v1.0.6 — TWO-WAY viewer: publish my camera/mic back to the
-                     // sharer (off by default). First tap captures (permission
-                     // prompt then, not on join); later taps just enable/disable
-                     // via LiveKit — no re-offer, no signal. The host's PiP
-                     // follows the track events.
-                     function updateViewerButtons() {
-                     camBtn.textContent = camOn ? "📷 Camera on" : "📷 Camera off";
-                     camBtn.classList.toggle("on", camOn);
-                     micBtn.textContent = micOn ? "🎙 Mic on" : "🎙 Mic off";
-                     micBtn.classList.toggle("on", micOn);
-                     localVideo.classList.toggle("on", camOn && !!localCamPub);
-                     }
-                     camBtn.addEventListener("click", async function () {
-                     if (!lkRoom || ended) return;
-                     var turningOn = !camOn;
-                     try {
-                     var pub = await lkRoom.localParticipant.setCameraEnabled(turningOn);
-                     if (turningOn && pub && pub.track) {
-                     localCamPub = pub;
-                     pub.track.attach(localVideo);
-                     localVideo.play().catch(function () {});
-                     } else if (!turningOn && localCamPub && localCamPub.track) {
-                     localCamPub.track.detach();
-                     }
-                     camOn = turningOn;
-                     } catch (e) { return; }
-                     updateViewerButtons();
-                     });
-                     micBtn.addEventListener("click", async function () {
-                     if (!lkRoom || ended) return;
-                     var turningOn = !micOn;
-                     try {
-                     await lkRoom.localParticipant.setMicrophoneEnabled(turningOn);
-                     micOn = turningOn;
-                     } catch (e) { return; }
-                     updateViewerButtons();
-                     });
-
-                     async function connect() {
-                     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-                     if (!window.LivekitClient) {
-                     showEnded("Could not load the video player.", "Check your connection and reload the page.");
-                     return;
-                     }
-                     if (reconnectAttempts === 0) {
-                     showState("Waiting for the sharer…", "The share starts as soon as they are live.", true);
-                     }
-                     // v1.2.1 — the 30 s "sharer is offline" timer used to be
-                     // armed BEFORE connecting: on a slow link the viewer sat on
-                     // "livekit: connecting…" past 30 s and the page gave up with
-                     // the WRONG message while the host was live. The timer now
-                     // arms only AFTER a successful connect (armWatchTimer) —
-                     // "connected but no track in 30 s" is the true offline case.
-                     if (watchTimer) clearTimeout(watchTimer);
-                     // Token first: the server checks the link password and mints
-                     // a short-lived LiveKit token (no login — the password in the
-                     // link is the only credential, same as /share/info above).
-                     var tok;
-                     diag.token = "fetching…"; updateDiag();
-                     try {
-                     var r = await fetch("/livekit/web-token?room=" + encodeURIComponent(room) +
-                     "&p=" + encodeURIComponent(pwd));
-                     if (!r.ok) throw new Error("token HTTP " + r.status);
-                     tok = await r.json();
-                     diag.token = "ok"; updateDiag();
-                     } catch (e) {
-                     diag.token = "failed (" + (e && e.message ? e.message : "error") + ")";
-                     updateDiag();
-                     showEnded("Could not join the share.", "The link may have ended.");
-                     return;
-                     }
-                     hostUsername = tok.host_username || "";
-                     // E2EE: the shared key is the link password itself — the app
-                     // host derives the same key, so the media decrypts here and
-                     // nowhere else (not even on LiveKit's servers).
-                     var keyProvider;
-                     try {
-                     keyProvider = new LivekitClient.ExternalE2EEKeyProvider();
-                     // v1.2.0 — E2EE KEY FIX (proven from livekit-client's own
-                     // source, not guessed): setKey(string) derives the key
-                     // with PBKDF2 (100k iterations), but the Flutter app's
-                     // E2EEOptions.sharedKey passes the password's raw bytes
-                     // to the native key provider, which ratchets them with
-                     // HKDF — a DIFFERENT key from the same password. The
-                     // viewer joined the room (signalling worked — the host
-                     // saw "@web-… is watching") but could never decrypt a
-                     // frame, so no track ever appeared and the page waited on
-                     // "Waiting for the sharer…" forever. Passing the password
-                     // as raw bytes selects the HKDF path — the same derivation
-                     // the app uses — so the keys match and the media
-                     // decrypts. (Share passwords are ASCII, so these UTF-8
-                     // bytes are byte-for-byte the app's UTF-16 code units.)
-                     // v1.2.3 — KEY DERIVATION REVERTED to the string path
-                     // (PBKDF2). The v1.2.0 comment above was WRONG: the app's
-                     // native libwebrtc (webrtc-sdk m137, frame_crypto_transformer)
-                     // defaults key_derivation_algorithm to kPBKDF2 (100000 iter,
-                     // SHA-256, salt "LKFrameEncryptionKey") over the raw
-                     // password bytes — exactly what the JS SDK does for
-                     // setKey(string). The HKDF (ArrayBuffer) path made the keys
-                     // differ, so frames arrived (download KiB/s > 0, LIVE) but
-                     // never decrypted = black screen.
-                     await keyProvider.setKey(pwd);
-                     } catch (e) {
-                     showEnded("Could not start encryption.", "Try a newer browser.");
-                     return;
-                     }
-                     // v1.2.3 — E2EE WORKER (the real viewer bug): livekit-client's
-                     // E2EE needs a Web Worker that does the frame decrypt. The
-                     // page passed only { keyProvider } — no `worker` — so the SDK
-                     // had nothing to post keys/RTP maps to ("worker is missing"),
-                     // the join stalled at \"livekit: connecting…\" and no frame
-                     // could ever be decrypted. A cross-origin Worker URL is not
-                     // allowed, so fetch the SDK's own classic worker script from
-                     // the same pinned CDN version and run it from a blob: URL.
-                     var e2eeWorker;
-                     try {
-                     var wr = await fetch("https://cdn.jsdelivr.net/npm/livekit-client@2.15.16/dist/livekit-client.e2ee.worker.js");
-                     if (!wr.ok) throw new Error("HTTP " + wr.status);
-                     var wtxt = await wr.text();
-                     e2eeWorker = new Worker(URL.createObjectURL(new Blob([wtxt], { type: "text/javascript" })));
-                     } catch (e) {
-                     diag.livekit = "e2ee worker failed (" + (e && e.message ? e.message : "error") + ")";
-                     updateDiag();
-                     showEnded("Could not start encryption.", "Check your connection and reload the page.");
-                     return;
-                     }
-                     var roomObj = new LivekitClient.Room({
-                     adaptiveStream: true,
-                     dynacast: true,
-                     e2ee: { keyProvider: keyProvider, worker: e2eeWorker }
-                     });
-                     lkRoom = roomObj;
-                     roomObj.on(LivekitClient.RoomEvent.TrackSubscribed, onTrackSubscribed);
-                     roomObj.on(LivekitClient.RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
-                     roomObj.on(LivekitClient.RoomEvent.ParticipantConnected, function (p) {
-                     refreshPeople();
-                     });
-                     roomObj.on(LivekitClient.RoomEvent.ParticipantDisconnected, function (p) {
-                     refreshPeople();
-                     if (p.identity === hostUsername) {
-                     showEnded("Share ended.", "The sharer stopped sharing.");
-                     }
-                     });
-                     roomObj.on(LivekitClient.RoomEvent.Reconnecting, function () {
-                     diag.livekit = "reconnecting"; updateDiag(); showReconnecting();
-                     });
-                     roomObj.on(LivekitClient.RoomEvent.Reconnected, function () {
-                     diag.livekit = "connected"; updateDiag(); hideReconnecting();
-                     });
-                     roomObj.on(LivekitClient.RoomEvent.EncryptionError, function (err) {
-                     diag.end = "e2ee error: " + (err && err.message ? err.message : "?"); updateDiag();
-                     });
-                     roomObj.on(LivekitClient.RoomEvent.Disconnected, function () {
-                     diag.livekit = "disconnected"; updateDiag();
-                     if (!ended) scheduleRejoin();
-                     });
-                     diag.livekit = "connecting…"; updateDiag();
-                     // v1.2.1 — CONNECT TIMEOUT (user's screenshots 2026-12-06
-                     // 12:20-12:21: "livekit: connecting… · people: 0" for 13-16 s
-                     // and counting, while the phone had published 13 s earlier):
-                     // room.connect() has no timeout of its own — on a slow link
-                     // the WebSocket handshake can sit in CONNECTING forever, the
-                     // promise never settles, and the viewer never joins (this is
-                     // NOT the E2EE/decrypt failure — that only matters after a
-                     // join). After 15 s without a settle, drop this attempt and
-                     // let the rejoin loop try again with backoff; a later attempt
-                     // usually gets through once the link frees up.
-                     var connectTimedOut = false;
-                     var connectTimer = setTimeout(function () {
-                     connectTimedOut = true;
-                     diag.livekit = "connect timeout (15s)"; updateDiag();
-                     try { roomObj.disconnect(); } catch (e) {}
-                     if (!ended) scheduleRejoin();
-                     }, 15000);
-                     try {
-                     await roomObj.connect(tok.url, tok.token);
-                     clearTimeout(connectTimer);
-                     if (connectTimedOut || ended) return;
-                     reconnectAttempts = 0;
-                     diag.livekit = "connected"; diag.room = tok.room || ""; refreshPeople();
-                     armWatchTimer();
-                     // The host may already be publishing (joined late): attach
-                     // tracks that are already in the room — the SDK also fires
-                     // TrackSubscribed for them, but the sweep covers the race
-                     // where the event fired before our listener attached.
-                     roomObj.remoteParticipants.forEach(function (participant) {
-                     participant.videoTrackPublications.forEach(function (pub) {
-                     if (pub.track) onTrackSubscribed(pub.track, pub, participant);
-                     });
-                     participant.audioTrackPublications.forEach(function (pub) {
-                     if (pub.track) onTrackSubscribed(pub.track, pub, participant);
-                     });
-                     });
-                     } catch (e) {
-                     clearTimeout(connectTimer);
-                     if (connectTimedOut) return; // the timer already rejoin-scheduled
-                     diag.livekit = "connect failed (" + (e && e.message ? e.message : "error") + ")";
-                     updateDiag();
-                     if (!ended) scheduleRejoin();
-                     }
-                     }
-
-                     if (!room || !pwd) {
-                     showEnded("This share link is incomplete.", "Open the full link the sharer sent you.");
-                     return;
-                     }
-                     // Validate the link (and learn screen vs camera + host name)
-                     // before opening the signalling socket.
-                     fetch("/share/info?room=" + encodeURIComponent(room) +
-                     "&pwd=" + encodeURIComponent(pwd))
-                     .then(function (r) {
-                     if (!r.ok) throw new Error("invalid");
-                     return r.json();
-                     })
-                     .then(function (info) {
-                     diag.info = "ok (" + (info.kind || "?") + ")"; updateDiag();
-                     // v0.6.16: "microphone" is audio-only — label, footer and
-                     // fullscreen button follow it. v0.6.18: screen/camera carry
-                     // a mic track too (off by default), so the header mute
-                     // button is shown for every kind.
-                     isMic = info.kind === "microphone";
-                     var isCamera = info.kind === "camera";
-                     kindLabel.textContent = isMic ? "Microphone share"
-                     : (isCamera ? "Camera share" : "Screen share");
-                     muteBtn.style.display = "inline-block";
-                     updateMuteButtons();
-                     if (isMic) {
-                     fsBtn.style.display = "none";
-                     micMuteBtn.style.display = "inline-block";
-                     footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
-                     "</b> is sharing their microphone live — audio only, no video.";
-                     } else {
-                     footer.innerHTML = "<b>" + escapeHtml(info.host_username || "") +
-                     "</b> is sharing their " + (isCamera ? "camera" : "screen") +
-                     " live — video + mic audio (mic off by default).";
-                     }
-                     connect();
-                     // v1.0.6 — two-way viewer: Camera/Mic controls for screen
-                     // and camera shares (microphone sessions stay audio-only).
-                     if (!isMic) viewerBar.style.display = "flex";
-                     })
-                     .catch(function () {
-                     diag.info = "failed"; diag.end = "invalid link"; updateDiag();
-                     showEnded("This share link is invalid or has ended.",
-                     "The sharer may have stopped sharing. Ask them for a fresh link.");
-                     });
-
-                     function escapeHtml(s) {
-                     return String(s).replace(/[&<>"']/g, function (c) {
-                     return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-                     });
-                     }
-                     })();
-                     </script>
+        try {
+          key = await deriveKey();
+        } catch (e) {
+          showError("Could not prepare decryption in this browser.");
+          return;
+        }
+        showPanel("Connecting…", "Joining the live share.", true, false);
+        setStatus("Connecting…");
+        connect();
+      }
+      init();
+    </script>
   </body>
 </html>

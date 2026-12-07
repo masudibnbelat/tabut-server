@@ -1,7 +1,7 @@
 //! Shared server state: configuration (from env) and the `AppState`
 //! every handler receives (database, rate limiter, online peers).
 
-use crate::{fcm::FcmClient, ratelimit::RateLimiter};
+use crate::{fcm::FcmClient, ratelimit::RateLimiter, relay::RelayRoom};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, Mutex};
 
@@ -84,26 +84,26 @@ pub struct AppState {
     /// signal frame; on expiry (or cancel/hangup) it becomes a
     /// missed call instead of vanishing silently.
     pub pending_calls: Arc<Mutex<HashMap<String, PendingCall>>>,
-    /// Browser share viewers (v0.6.5): room_id -> (channel that
-    /// feeds their /share/ws socket, connection id). A browser tab
-    /// has no Buraq account and no /ws token, so it cannot be in
-    /// `peers` — the host app addresses it as the pseudo-user
-    /// "web-viewer" and ws.rs forwards those frames here instead
-    /// of resolving a username. One viewer per room at a time
-    /// (a new tab replaces the old one); unregister only removes
-    /// the entry when it still belongs to THIS socket.
-    pub share_viewers: Arc<Mutex<HashMap<String, (mpsc::UnboundedSender<String>, String)>>>,
     /// App share viewers (v0.6.6): room_id -> viewer user ids, as
     /// recorded by POST /share/join. The host's Stop (revoke) and a
     /// dead host socket must END the viewers' screens — the old
     /// code only deleted the session row, so a viewer whose
     /// share-bye signal was lost (or whose host was swiped away)
     /// sat on a frozen last frame forever. notify_share_ended
-    /// (share.rs) pushes a share-bye to every id here AND to the
-    /// browser tab in share_viewers. In-memory only: a restart
+    /// (share.rs) pushes a share-bye to every id here; the relay
+    /// room itself is closed separately (relay::close_room), which
+    /// is what ends browser viewers too. In-memory only: a restart
     /// drops it, and the viewers' own disconnect watchdogs are the
     /// fallback then.
     pub share_app_viewers: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// Live share relay rooms (v1.3.0): share room_id -> the
+    /// host / app viewer / web viewer connections currently
+    /// relaying encrypted frames through this server (relay.rs).
+    /// In-memory only — a restart ends every live share, and the
+    /// clients see their relay socket close. The durable session
+    /// (who may join, password hash) stays in `share_sessions`;
+    /// this map only holds the live sockets.
+    pub relay_rooms: Arc<Mutex<HashMap<String, RelayRoom>>>,
 }
 
 /// A call offer waiting for an offline callee (v0.6.0 push-to-ring).
