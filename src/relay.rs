@@ -1,4 +1,4 @@
-//! Built-in share relay (v1.3.0) — CalNyx-style frame relay for
+//! Built-in share relay (v1.3.1) — CalNyx-style frame relay for
 //! screen / camera share, replacing LiveKit Cloud entirely.
 //!
 //! Why: LiveKit Cloud imposed participant/minute limits and needed
@@ -31,9 +31,15 @@
 //!   "mic":bool}` is forwarded to the opposite side as
 //!   `{"type":"peer-media","video":bool,"mic":bool,
 //!   "username":"..."}`; `{"type":"leave"}` ends this socket.
-//!   The host also gets `{"type":"viewers","count":n}` (app
-//!   viewers only), `{"type":"peer-joined","username":"..."}` and
-//!   `{"type":"peer-left","username":"..."}`. Viewers get
+//!   The host also gets `{"type":"viewers","count":n,
+//!   "app_count":n,"web_count":n}` — `count` is the TOTAL
+//!   (app + browser), so a PC browser preview counts as a
+//!   viewer on the host screen (v1.3.1; before that web viewers
+//!   were invisible to the host and it kept saying "Waiting
+//!   for a viewer…" while the PC was already watching) — plus
+//!   `{"type":"peer-joined","username":"..."}` and
+//!   `{"type":"peer-left","username":"..."}` for app viewers.
+//!   Viewers get
 //!   `{"type":"ended","message":"..."}` when the host disconnects
 //!   or the session is revoked.
 //! * Binary frames are OPAQUE to this server:
@@ -142,13 +148,33 @@ impl RelayRoom {
         self.host.is_none() && self.viewers.is_empty() && self.web_viewers.is_empty()
     }
 
-    /// App viewers only — web viewers never count toward the
-    /// host's viewer chip.
     fn app_viewer_count(&self) -> usize {
         self.viewers
             .iter()
             .filter(|c| c.role == RelayRole::Viewer)
             .count()
+    }
+
+    fn web_viewer_count(&self) -> usize {
+        self.web_viewers
+            .iter()
+            .filter(|c| c.role == RelayRole::Web)
+            .count()
+    }
+
+    /// The `viewers` text frame for the host. `count` is the
+    /// total (app + browser); newer apps read the split and
+    /// show browser viewers on the host screen. Older apps
+    /// ignore the split and keep their old behaviour (they
+    /// only ever showed app viewers by name).
+    fn viewers_frame(&self) -> String {
+        json!({
+            "type": "viewers",
+            "count": self.app_viewer_count() + self.web_viewer_count(),
+            "app_count": self.app_viewer_count(),
+            "web_count": self.web_viewer_count(),
+        })
+        .to_string()
     }
 }
 
@@ -414,12 +440,7 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
                             ),
                         ));
                     }
-                    sends.push((
-                        tx.clone(),
-                        RelayOut::Text(
-                            json!({ "type": "viewers", "count": room.app_viewer_count() }).to_string(),
-                        ),
-                    ));
+                    sends.push((tx.clone(), RelayOut::Text(room.viewers_frame())));
                 }
                 RelayRole::Viewer => {
                     // A reconnecting viewer replaces its stale
@@ -436,18 +457,18 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
                                     .to_string(),
                             ),
                         ));
-                        sends.push((
-                            host.tx.clone(),
-                            RelayOut::Text(
-                                json!({ "type": "viewers", "count": room.app_viewer_count() })
-                                    .to_string(),
-                            ),
-                        ));
+                        sends.push((host.tx.clone(), RelayOut::Text(room.viewers_frame())));
                     }
                 }
                 RelayRole::Web => {
                     room.web_viewers.push(conn.clone());
                     sends.push((tx.clone(), ready));
+                    // Tell the host a browser is watching, so its
+                    // screen stops saying "Waiting for a viewer…"
+                    // while the PC preview is already live.
+                    if let Some(host) = &room.host {
+                        sends.push((host.tx.clone(), RelayOut::Text(room.viewers_frame())));
+                    }
                 }
             }
         }
@@ -642,7 +663,8 @@ async fn forward_binary(state: &AppState, room_id: &str, role: RelayRole, data: 
 
 /// Remove this connection from its room and tell whoever needs
 /// to know. Host leaving ends the room; an app viewer leaving
-/// notifies the host; a web viewer leaving is silent. A
+/// notifies the host (peer-left + viewers); a web viewer
+/// leaving notifies the host with a fresh viewers count. A
 /// connection that was already replaced/removed (conn_id no
 /// longer in the room) notifies nobody.
 async fn on_disconnect(
@@ -689,19 +711,19 @@ async fn on_disconnect(
                                         .to_string(),
                                 ),
                             ));
-                            sends.push((
-                                host.tx.clone(),
-                                RelayOut::Text(
-                                    json!({ "type": "viewers", "count": room.app_viewer_count() })
-                                        .to_string(),
-                                ),
-                            ));
+                            sends.push((host.tx.clone(), RelayOut::Text(room.viewers_frame())));
                         }
                     }
                     remove_room = room.is_empty();
                 }
                 RelayRole::Web => {
+                    let before = room.web_viewers.len();
                     room.web_viewers.retain(|c| c.conn_id != conn_id);
+                    if room.web_viewers.len() != before {
+                        if let Some(host) = &room.host {
+                            sends.push((host.tx.clone(), RelayOut::Text(room.viewers_frame())));
+                        }
+                    }
                     remove_room = room.is_empty();
                 }
             }
