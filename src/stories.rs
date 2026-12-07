@@ -26,6 +26,14 @@
 //!     user accepted AFTER the story was posted does not
 //!     retroactively gain access.
 //!   * View count + viewer list come from `story_views`.
+//!     PRIVACY (v1.2.5, user rule — pinned here, not just in the
+//!     client): the view COUNT is public — `story_json` below
+//!     includes `view_count` for every story, whoever asks —
+//!     but the viewer IDENTITIES are owner-only:
+//!     `list_viewers` answers 403 to anyone who is not the
+//!     story's author, and no other endpoint serialises viewer
+//!     names at all. The client must never ask for viewers of
+//!     someone else's story either; the server is the backstop.
 //!
 //! Media: a photo/video story references a chunked upload made first
 //! via POST /media/upload (kind image|video). Creating the story
@@ -360,6 +368,10 @@ fn story_json(
         "created_at": story.created_at,
         "expires_at": story.expires_at,
         "view_count": view_count(conn, &story.id)?,
+        // v1.2.5 — the count is PUBLIC by design (anyone who can
+        // see the story sees how many viewed it). Viewer names
+        // are never serialised here; they come only from
+        // `list_viewers`, which is owner-only (see below).
         "viewed_by_me": viewed_by(conn, &story.id, viewer_id)?,
     }))
 }
@@ -635,6 +647,11 @@ pub async fn list_viewers(
     let db = state.db.lock().await;
     let story = get_story(&db, &story_id)?
         .ok_or_else(|| ApiError::not_found("no such story"))?;
+    // v1.2.5 — PRIVACY: viewer identities are owner-only. Anyone
+    // else gets 403 (`{"error": "only the author can see
+    // viewers"}`) — the view COUNT is public (see `story_json`),
+    // but WHO viewed is never revealed to a non-owner, through
+    // this endpoint or any other.
     if story.author_user_id != user_id {
         return Err(ApiError::forbidden("only the author can see viewers"));
     }
