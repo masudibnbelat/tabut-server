@@ -76,6 +76,38 @@ pub fn hash_secret(value: &str) -> Result<String, ApiError> {
 
 /// Constant-time-ish verification against a stored Argon2id hash.
 /// Returns false (not an error) when the value simply does not match.
+/// Auth token for a share password: SHA-256 hex of the password.
+/// Clients send only this token; the password itself (which also
+/// derives the E2E media key) never reaches the server, so the
+/// server — and anyone reading its logs or database — cannot
+/// derive the key or watch the share.
+pub fn share_auth_token(password: &str) -> String {
+    use sha2::Digest;
+    let digest = Sha256::digest(password.trim().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Verify a share credential against the stored Argon2 hash.
+/// Accepts the blind token (new clients) or the raw password
+/// (old clients / sessions created before blind auth).
+pub fn verify_share(token: Option<&str>, password: Option<&str>, stored_hash: &str) -> bool {
+    if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        if verify_secret(t, stored_hash) {
+            return true;
+        }
+    }
+    if let Some(pw) = password.map(str::trim).filter(|p| !p.is_empty()) {
+        if verify_secret(&share_auth_token(pw), stored_hash) {
+            return true;
+        }
+        // Sessions created before blind auth stored Argon2(password).
+        if verify_secret(pw, stored_hash) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn verify_secret(value: &str, stored_hash: &str) -> bool {
     let parsed = match PasswordHash::new(stored_hash) {
         Ok(p) => p,

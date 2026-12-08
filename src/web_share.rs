@@ -1,9 +1,11 @@
 //! Browser share viewer: watch a screen/camera share in ANY
 //! browser — no Tabut app install needed for the viewer.
 //!
-//! The link is `https://<server>/share/<room>?p=<pwd>`; the
-//! password in the link is the only credential, exactly as it
-//! was for the app link.
+//! The link is `https://<server>/share/<room>#<pwd>`; the
+//! password rides in the URL fragment, which browsers never
+//! send to the server. The page proves it with a SHA-256 token
+//! header, so the password (and the E2E key derived from it)
+//! never reaches this server. Legacy `?p=` links still work.
 //!
 //! How it works (v1.3.0, built-in relay):
 //! * `GET /share/:roomId` serves the self-contained viewer page
@@ -75,6 +77,7 @@ struct ShareSessionInfo {
 async fn lookup_share(
     state: &AppState,
     room: &str,
+    token: Option<&str>,
     password: &str,
 ) -> Result<ShareSessionInfo, ApiError> {
     let row: Option<(String, String, String, i64, i64)> = {
@@ -95,7 +98,7 @@ async fn lookup_share(
     if revoked != 0 || now >= expires_at {
         return Err(ApiError::not_found("share link is invalid or expired"));
     }
-    if !auth::verify_secret(password.trim(), &password_hash) {
+    if !auth::verify_share(token, Some(password.trim()), &password_hash) {
         return Err(ApiError::unauthorized("wrong share password"));
     }
     // An old "microphone" session is a camera share with audio.
@@ -117,9 +120,16 @@ async fn lookup_share(
 /// password is the credential; a wrong one gets the generic 404.
 pub async fn share_info(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let room = query.get("room").cloned().unwrap_or_default();
+    // Blind auth: the viewer sends SHA-256(password) in a header so
+    // the password itself never appears in a URL or server log.
+    let token = headers
+        .get("x-share-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let password = query
         .get("pwd")
         .cloned()
@@ -133,7 +143,7 @@ pub async fn share_info(
             "too many attempts — try again later",
         ));
     }
-    let info = lookup_share(&state, &room, &password).await?;
+    let info = lookup_share(&state, &room, token.as_deref(), &password).await?;
     let host_username = {
         let db = state.db.lock().await;
         db::get_user_by_id(&db, &info.host_user_id)?

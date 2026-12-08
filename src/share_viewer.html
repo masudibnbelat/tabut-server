@@ -151,7 +151,17 @@
       var enc = new TextEncoder();
       var room = decodeURIComponent((location.pathname.split("/").filter(Boolean).pop() || ""));
       var params = new URLSearchParams(location.search);
-      var password = params.get("p") || params.get("pwd") || "";
+      // The password lives in the URL fragment (#...), which the
+      // browser never sends to the server. Legacy ?p= links still work.
+      var password = decodeURIComponent((location.hash || "").replace(/^#/, "")) ||
+        params.get("p") || params.get("pwd") || "";
+      var authToken = "";
+      async function computeAuthToken() {
+        var digest = await crypto.subtle.digest("SHA-256", enc.encode(password));
+        authToken = Array.from(new Uint8Array(digest)).map(function (b) {
+          return b.toString(16).padStart(2, "0");
+        }).join("");
+      }
 
       var els = {
         kind: document.getElementById("kindLabel"),
@@ -405,7 +415,8 @@
         ws = new WebSocket(proto + "//" + location.host + "/relay/share");
         ws.binaryType = "arraybuffer";
         ws.onopen = function () {
-          ws.send(JSON.stringify({ type: "join-web", room_id: room, password: password }));
+          // Blind auth: only the SHA-256 token goes on the wire.
+          ws.send(JSON.stringify({ type: "join-web", room_id: room, password_hash: authToken }));
         };
         ws.onmessage = function (event) {
           if (typeof event.data === "string") handleText(event.data);
@@ -434,8 +445,10 @@
         }
         showPanel("Connecting…", "Checking the share link.", true, false);
         try {
-          var resp = await fetch("/share/info?room=" + encodeURIComponent(room) +
-            "&p=" + encodeURIComponent(password));
+          await computeAuthToken();
+          var resp = await fetch("/share/info?room=" + encodeURIComponent(room), {
+            headers: { "X-Share-Token": authToken }
+          });
           if (!resp.ok) {
             var body = {};
             try { body = await resp.json(); } catch (e) {}

@@ -206,6 +206,7 @@ struct FirstMsg {
     msg_type: String,
     room_id: Option<String>,
     password: Option<String>,
+    password_hash: Option<String>,
 }
 
 /// A validated handshake: who this connection is and where it goes.
@@ -272,7 +273,7 @@ async fn validate(
     if revoked != 0 || now >= expires_at {
         return Err("share link is invalid or expired".to_string());
     }
-    if !auth::verify_secret(password.trim(), &password_hash) {
+    if !auth::verify_share(first.password_hash.as_deref(), Some(password.trim()), &password_hash) {
         return Err("wrong share password".to_string());
     }
     // The session kind on the wire is screen|camera; an old

@@ -84,6 +84,10 @@ pub struct CreateShareReq {
     pub viewer_username: String,
     /// "screen", "camera" or "microphone".
     pub kind: String,
+    /// Blind auth token (SHA-256 hex of the client-generated
+    /// password). When present the server never sees the password.
+    #[serde(default)]
+    pub password_hash: Option<String>,
 }
 
 pub async fn create_share(
@@ -126,8 +130,25 @@ pub async fn create_share(
         }
     }
     let room_id = random_token(ROOM_ID_LEN);
-    let password = random_token(PASSWORD_LEN);
-    let password_hash = auth::hash_secret(&password)?;
+    // Blind auth: new clients generate the password on-device and
+    // send only its SHA-256 token; the server stores Argon2(token)
+    // and can neither recover the password nor derive the E2E key.
+    // Old clients omit the token: the server generates a password
+    // (returned once, as before) and stores Argon2(token) the same
+    // way, so both flows verify through auth::verify_share.
+    let (password, password_hash) = match req.password_hash.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(token) => {
+            if token.len() != 64 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(ApiError::bad_request("password_hash must be a SHA-256 hex token"));
+            }
+            (String::new(), auth::hash_secret(token)?)
+        }
+        None => {
+            let password = random_token(PASSWORD_LEN);
+            let hash = auth::hash_secret(&auth::share_auth_token(&password))?;
+            (password, hash)
+        }
+    };
     let now = chrono::Utc::now().timestamp();
     db.execute(
         "INSERT INTO share_sessions (room_id, host_user_id, viewer_username, password_hash, kind, created_at, expires_at, revoked)
@@ -155,7 +176,10 @@ pub async fn create_share(
 #[derive(Deserialize)]
 pub struct JoinShareReq {
     pub room_id: String,
-    pub password: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub password_hash: Option<String>,
 }
 
 pub async fn join_share(
@@ -202,7 +226,7 @@ pub async fn join_share(
     if revoked != 0 || now >= expires_at || !allowed {
         return Err(ApiError::not_found("share link is invalid or expired"));
     }
-    if !auth::verify_secret(req.password.trim(), &password_hash) {
+    if !auth::verify_share(req.password_hash.as_deref(), req.password.as_deref(), &password_hash) {
         return Err(ApiError::unauthorized("wrong share password"));
     }
     let host = db::get_user_by_id(&db, &host_user_id)?
