@@ -235,23 +235,13 @@ pub async fn login(
     let user = db::get_user_by_username(&db, &req.username)?
         .ok_or_else(|| ApiError::unauthorized("wrong username or password"))?;
 
-    // Apply a confirmed recovery whose 24h delay has passed.
-    let mut recovery_pending = false;
-    if let Some(rec) = db::get_open_recovery(&db, &user.id)? {
-        if rec.status == "confirmed" {
-            if let (Some(new_hash), Some(effective_at)) = (rec.new_password_hash.clone(), rec.effective_at) {
-                if chrono::Utc::now().timestamp() >= effective_at {
-                    db::set_password(&db, &user.id, &new_hash)?;
-                    db::apply_recovery(&db, &rec.id)?;
-                    tracing::info!(username = %user.username, "recovery applied after 24h delay");
-                } else {
-                    recovery_pending = true;
-                }
-            }
-        } else if rec.status == "pending" {
-            recovery_pending = true;
-        }
-    }
+    // Settle an open recovery: apply it when the 24h delay has
+    // passed, expire a stale unconfirmed request, else report it
+    // pending so the app can warn (shared with the socket path).
+    let recovery_pending = matches!(
+        crate::recovery::settle_open_recovery(&db, &user.id)?,
+        crate::recovery::RecoveryNotice::Pending { .. }
+    );
 
     // Re-read the (possibly just rotated) password hash.
     let user = db::get_user_by_username(&db, &req.username)?
@@ -909,6 +899,11 @@ pub struct GroupMessageReq {
     // Without it every group voice showed 0:00 on the receivers.
     #[serde(default)]
     pub duration_sec: Option<i64>,
+    // Voice waveform as digits 0-9 (server 1.3.5): carried into
+    // every member's envelope so group voice bubbles draw the
+    // real wave, like 1-1 messages.
+    #[serde(default)]
+    pub waveform: Option<String>,
 }
 
 pub async fn send_group_message(
@@ -979,6 +974,13 @@ pub async fn send_group_message(
     if let Some(duration_sec) = &req.duration_sec {
         envelope_json["duration_sec"] = json!(duration_sec);
     }
+    // Voice waveform (server 1.3.5): digits 0-9 only, bounded.
+    if let Some(waveform) = &req.waveform {
+        let clean: String = waveform.chars().filter(|c| c.is_ascii_digit()).take(64).collect();
+        if !clean.is_empty() {
+            envelope_json["waveform"] = json!(clean);
+        }
+    }
     let envelope = STANDARD.encode(envelope_json.to_string().as_bytes());
     let mut sent_to = 0usize;
     for member_id in &others {
@@ -1037,6 +1039,7 @@ fn group_json(g: &db::GroupInfo) -> serde_json::Value {
         "created_at": g.created_at,
         "has_photo": g.photo_path.is_some(),
         "photo_version": g.photo_version,
+        "creator": g.creator,
         "nicknames": g
             .nicknames
             .iter()

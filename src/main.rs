@@ -256,6 +256,7 @@ async fn main() {
             post(handlers::recovery_verify_words),
         )
         .route("/recovery/cancel", post(handlers::recovery_cancel))
+        .route("/recovery/status", get(recovery::recovery_status))
         .route("/auth/user-form", post(userform::user_form))
         .route("/users/me/fcm-token", post(delivery::set_fcm_token_handler))
         .route("/receipts", post(delivery::receipt_handler))

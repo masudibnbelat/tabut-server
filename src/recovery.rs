@@ -102,6 +102,84 @@ pub async fn set_secret(
     Ok(Json(json!({ "status": "saved" })))
 }
 
+/// What settling an open recovery produced, for the connect /
+/// login warning paths.
+pub enum RecoveryNotice {
+    /// Nothing open (or a stale request expired quietly).
+    None,
+    /// A recovery is still waiting: warn the account owner.
+    Pending { effective_at: i64 },
+    /// The 24h delay passed and the new password is now active.
+    Applied,
+}
+
+/// Settle the account's open recovery, if any: apply a confirmed
+/// recovery whose delay has passed (this used to happen only at
+/// login, so a phone that stayed logged in was warned on every
+/// reconnect and the recovery never took effect), expire an
+/// unconfirmed request older than the delay, and otherwise
+/// report it as pending.
+pub fn settle_open_recovery(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<RecoveryNotice, rusqlite::Error> {
+    let Some(rec) = db::get_open_recovery(conn, user_id)? else {
+        return Ok(RecoveryNotice::None);
+    };
+    let now = chrono::Utc::now().timestamp();
+    if rec.status == "confirmed" {
+        if let (Some(new_hash), Some(effective_at)) = (rec.new_password_hash.clone(), rec.effective_at) {
+            if now >= effective_at {
+                db::set_password(conn, user_id, &new_hash)?;
+                db::apply_recovery(conn, &rec.id)?;
+                tracing::info!(user_id = %user_id, "recovery applied after 24h delay");
+                return Ok(RecoveryNotice::Applied);
+            }
+            return Ok(RecoveryNotice::Pending { effective_at });
+        }
+        return Ok(RecoveryNotice::Pending { effective_at: 0 });
+    }
+    // Unconfirmed ("pending") request: the owner never finished
+    // confirming it. Past the delay window it is stale — expire
+    // it instead of warning forever.
+    if now - rec.requested_at > db::RECOVERY_DELAY_SECS {
+        db::cancel_recovery(conn, &rec.id)?;
+        tracing::info!(user_id = %user_id, "stale unconfirmed recovery expired");
+        return Ok(RecoveryNotice::None);
+    }
+    Ok(RecoveryNotice::Pending { effective_at: 0 })
+}
+
+/// Whether a password recovery is open on this account, so
+/// Settings can show it and offer Cancel (the warning toast
+/// alone left the owner with no way to act).
+pub async fn recovery_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = require_auth(&state, &headers, &query)?;
+    let db = state.db.lock().await;
+    let notice = settle_open_recovery(&db, &user_id)?;
+    Ok(Json(match notice {
+        RecoveryNotice::Pending { effective_at } => json!({
+            "pending": true,
+            "status": "pending",
+            "effective_at": effective_at,
+        }),
+        RecoveryNotice::Applied => json!({
+            "pending": false,
+            "status": "applied",
+            "effective_at": 0,
+        }),
+        RecoveryNotice::None => json!({
+            "pending": false,
+            "status": "none",
+            "effective_at": 0,
+        }),
+    }))
+}
+
 /// Whether this account has recovery words set (Settings shows
 /// "Set" vs "Not set" from this — the words are never returned).
 pub async fn words_status(

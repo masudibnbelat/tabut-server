@@ -601,6 +601,8 @@ pub struct GroupInfo {
     pub photo_version: i64,
     /// (username, nickname) pairs, as stored.
     pub nicknames: Vec<(String, String)>,
+    /// The creator's username — the group's admin in the app.
+    pub creator: String,
 }
 
 /// One group's members + nicknames, shared by
@@ -613,6 +615,7 @@ fn group_info_for(
     created_at: i64,
     photo_path: Option<String>,
     photo_version: i64,
+    creator: &str,
 ) -> Result<GroupInfo, rusqlite::Error> {
     let members = {
         let mut stmt = conn.prepare(
@@ -634,6 +637,7 @@ fn group_info_for(
         photo_path,
         photo_version,
         nicknames,
+        creator: creator.to_string(),
     })
 }
 
@@ -647,8 +651,9 @@ pub fn get_groups_for_user(
     // take_pending_envelopes).
     let rows = {
         let mut stmt = conn.prepare(
-            "SELECT g.id, g.name, g.created_at, g.photo_path, g.photo_version FROM groups g
+            "SELECT g.id, g.name, g.created_at, g.photo_path, g.photo_version, cu.username FROM groups g
              JOIN group_members gm ON gm.group_id = g.id
+             JOIN users cu ON cu.id = g.creator_user_id
              WHERE gm.user_id = ?1 ORDER BY g.created_at DESC",
         )?;
         let x = stmt
@@ -659,13 +664,14 @@ pub fn get_groups_for_user(
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         x
     };
     let mut out = Vec::new();
-    for (id, name, created_at, photo_path, photo_version) in rows {
+    for (id, name, created_at, photo_path, photo_version, creator) in rows {
         out.push(group_info_for(
             conn,
             &id,
@@ -673,6 +679,7 @@ pub fn get_groups_for_user(
             created_at,
             photo_path,
             photo_version,
+            &creator,
         )?);
     }
     Ok(out)
@@ -686,7 +693,8 @@ pub fn get_group(
 ) -> Result<Option<GroupInfo>, rusqlite::Error> {
     let row = conn
         .query_row(
-            "SELECT id, name, created_at, photo_path, photo_version FROM groups WHERE id = ?1",
+            "SELECT g.id, g.name, g.created_at, g.photo_path, g.photo_version, cu.username
+             FROM groups g JOIN users cu ON cu.id = g.creator_user_id WHERE g.id = ?1",
             params![group_id],
             |row| {
                 Ok((
@@ -695,14 +703,15 @@ pub fn get_group(
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             },
         )
         .optional()?;
     match row {
         None => Ok(None),
-        Some((id, name, created_at, photo_path, photo_version)) => Ok(Some(
-            group_info_for(conn, &id, &name, created_at, photo_path, photo_version)?,
+        Some((id, name, created_at, photo_path, photo_version, creator)) => Ok(Some(
+            group_info_for(conn, &id, &name, created_at, photo_path, photo_version, &creator)?,
         )),
     }
 }

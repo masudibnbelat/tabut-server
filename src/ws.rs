@@ -275,16 +275,28 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
     }
 
     // Warn about a pending recovery (old-device warning, plan page 8).
+    // Settling first: a confirmed recovery past its 24h delay takes
+    // effect here instead of warning forever on a phone that never
+    // logs in again, and a stale unconfirmed request expires.
     {
         let db = state.db.lock().await;
-        if let Ok(Some(rec)) = db::get_open_recovery(&db, &user_id) {
-            let frame = json!({
-                "type": "recovery_warning",
-                "status": rec.status,
-                "message": "A password recovery is pending on this account. If that was not you, cancel it from Settings.",
-            })
-            .to_string();
-            let _ = sender.send(Message::Text(frame)).await;
+        if let Ok(notice) = crate::recovery::settle_open_recovery(&db, &user_id) {
+            let frame = match notice {
+                crate::recovery::RecoveryNotice::Pending { .. } => Some(json!({
+                    "type": "recovery_warning",
+                    "status": "pending",
+                    "message": "A password recovery is pending on this account. If that was not you, cancel it from Settings.",
+                })),
+                crate::recovery::RecoveryNotice::Applied => Some(json!({
+                    "type": "recovery_warning",
+                    "status": "applied",
+                    "message": "Your password recovery has taken effect. Your new password is now active.",
+                })),
+                crate::recovery::RecoveryNotice::None => None,
+            };
+            if let Some(frame) = frame {
+                let _ = sender.send(Message::Text(frame.to_string())).await;
+            }
         }
     }
 
