@@ -55,10 +55,11 @@
 //!   never logs a password or a frame — at most a room id, a
 //!   username, and a role.
 //!
-//! Backpressure: every connection has a bounded outbound channel
-//! (32 frames) and forwarding uses `try_send` — a slow viewer
-//! drops frames (latest wins, like CalNyx's acquireLatestImage)
-//! instead of buffering without bound or stalling the host.
+//! Backpressure: text/audio use a bounded outbound channel
+//! (32 frames, `try_send`); video uses a per-connection
+//! latest-frame slot — a slow viewer's unsent frame is
+//! overwritten by the newest one, so the picture stays
+//! near-live instead of playing a stale backlog.
 //!
 //! One host per room: a second host gets "share already live".
 //! A viewer may join before the host's relay socket connects
@@ -78,7 +79,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, time::Duration};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Client frame kinds (first byte of a binary frame).
 const FRAME_VIDEO: u8 = 1;
@@ -131,6 +132,10 @@ pub struct RelayConn {
     pub username: String,
     pub role: RelayRole,
     pub tx: mpsc::Sender<RelayOut>,
+    /// Latest video frame only: a slow viewer overwrites the
+    /// pending frame instead of playing a stale backlog, so
+    /// the picture is always near-live.
+    pub video: watch::Sender<Option<Vec<u8>>>,
 }
 
 /// One relay room, keyed by share `room_id` in `AppState`.
@@ -385,12 +390,14 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
 
     // --- Register in the room. ---
     let (tx, mut rx) = mpsc::channel::<RelayOut>(OUTBOUND_CAPACITY);
+    let (video_tx, mut video_rx) = watch::channel::<Option<Vec<u8>>>(None);
     let conn = RelayConn {
         conn_id: conn_id.clone(),
         user_id: conn_user_id.clone(),
         username: username.clone(),
         role,
         tx: tx.clone(),
+        video: video_tx.clone(),
     };
     let mut sends: Vec<(mpsc::Sender<RelayOut>, RelayOut)> = Vec::new();
     let mut host_conflict = false;
@@ -488,6 +495,7 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
     // (after queued frames are delivered) and ends its socket.
     drop(conn);
     drop(tx);
+    drop(video_tx);
     for (target, out) in sends {
         let _ = target.try_send(out);
     }
@@ -541,6 +549,20 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
                     }
                     // Room closed / this connection replaced.
                     None => break,
+                }
+            }
+            changed = video_rx.changed() => {
+                match changed {
+                    Ok(()) => {
+                        let frame = video_rx.borrow_and_update().clone();
+                        if let Some(data) = frame {
+                            if sender.send(Message::Binary(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    // Room closed / this connection replaced.
+                    Err(_) => break,
                 }
             }
             _ = ping.tick() => {
@@ -639,7 +661,7 @@ async fn forward_binary(state: &AppState, room_id: &str, role: RelayRole, data: 
         _ => ROLE_BYTE_VIEWER,
     });
     framed.extend_from_slice(&data);
-    let targets: Vec<mpsc::Sender<RelayOut>> = {
+    let targets: Vec<(mpsc::Sender<RelayOut>, watch::Sender<Option<Vec<u8>>>)> = {
         let rooms = state.relay_rooms.lock().await;
         match rooms.get(room_id) {
             Some(room) => match role {
@@ -647,18 +669,28 @@ async fn forward_binary(state: &AppState, room_id: &str, role: RelayRole, data: 
                     .viewers
                     .iter()
                     .chain(room.web_viewers.iter())
-                    .map(|c| c.tx.clone())
+                    .map(|c| (c.tx.clone(), c.video.clone()))
                     .collect(),
-                RelayRole::Viewer => room.host.iter().map(|c| c.tx.clone()).collect(),
+                RelayRole::Viewer => room
+                    .host
+                    .iter()
+                    .map(|c| (c.tx.clone(), c.video.clone()))
+                    .collect(),
                 RelayRole::Web => Vec::new(),
             },
             None => Vec::new(),
         }
     };
-    for target in targets {
-        // Drop-on-full: a slow receiver skips frames instead of
-        // buffering them or stalling everyone else.
-        let _ = target.try_send(RelayOut::Binary(framed.clone()));
+    for (target, video) in targets {
+        if data[0] == FRAME_VIDEO {
+            // Latest wins: replace any unsent video frame so a
+            // slow receiver jumps straight to the newest picture
+            // instead of playing seconds of stale backlog.
+            video.send_replace(Some(framed.clone()));
+        } else {
+            // Audio keeps the bounded queue (small, ordered).
+            let _ = target.try_send(RelayOut::Binary(framed.clone()));
+        }
     }
 }
 
