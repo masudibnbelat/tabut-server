@@ -14,6 +14,7 @@
 
 mod auth;
 mod backup;
+mod calls;
 mod db;
 mod delivery;
 mod errors;
@@ -297,6 +298,15 @@ async fn main() {
         .route("/recovery/secret/confirm", post(recovery::confirm_secret))
         .route("/recovery/words/status", get(recovery::words_status))
         .route("/account/delete", post(recovery::delete_account))
+        // 1-1 audio/video calls (v1.3.1): mints a short-lived LiveKit
+        // access token for the authenticated user. Ring setup (invite/
+        // accept/decline/ended/busy) rides the existing /ws `signal`
+        // frames above; this is only the media-join credential. Needs
+        // LIVEKIT_API_KEY / LIVEKIT_API_SECRET / LIVEKIT_URL pointed at
+        // a self-hosted LiveKit server — never LiveKit Cloud (zero-cost
+        // rule). Screen/camera share is untouched by this and keeps
+        // using the relay above, not LiveKit.
+        .route("/calls/token", post(calls::call_token))
         .route("/ws", get(ws::ws_handler))
         .route("/media/upload", post(media::upload_chunk))
         .route("/media/:id", get(media::download))

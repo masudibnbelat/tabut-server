@@ -93,6 +93,9 @@ cargo build --release
 | `GITHUB_BACKUP_TOKEN` | *(none)* | Fine-grained PAT, Contents read+write, one private repo only. Backup disabled without it. |
 | `GITHUB_BACKUP_REPO` | *(none)* | `owner/repo` of the private backup repo. |
 | `BACKUP_KEY` | *(none)* | 64 hex chars (`openssl rand -hex 32`). Never change it afterwards — old backups become unreadable. |
+| `LIVEKIT_API_KEY` | *(none)* | Your **self-hosted** LiveKit server's API key. `/calls/token` returns 503 until all three `LIVEKIT_*` vars are set. |
+| `LIVEKIT_API_SECRET` | *(none)* | That same LiveKit server's API secret. Never LiveKit Cloud — zero-cost rule. |
+| `LIVEKIT_URL` | *(none)* | Your LiveKit server's client-facing WebSocket URL, e.g. `wss://livekit.example.com`. Returned verbatim in the `/calls/token` response. |
 
 ## API — full table
 
@@ -120,6 +123,7 @@ Auth: `Authorization: Bearer <token>` header, or `?token=<token>` for
 | `POST /recovery/start` | — | Identify only (username + DOB). Creates a pending request. Never resets anything by itself. |
 | `POST /recovery/confirm` | — | Prove with the 12-word phrase + new password. New password takes effect **24h after confirmation**. |
 | `POST /recovery/cancel` | Bearer | Cancel a pending/confirmed recovery (the old device's escape hatch). |
+| `POST /calls/token` | Bearer | Mint a short-lived LiveKit access token for a 1-1 audio/video call room (see "Calls" below). |
 | `GET /ws?token=...` | token | WebSocket relay (see below). |
 | `POST /share/create` | Bearer | Create a screen/camera share session: `{viewer_username, kind}` → `{room_id, password, kind, expires_at}`. Empty/`"*"` viewer = open link. |
 | `POST /share/join` | Bearer | Prove a share password: `{room_id, password}` → `{room_id, kind, host_username, expires_at}`. |
@@ -296,6 +300,50 @@ cloud minute cap, no API keys to configure, and no third party
 ever sees even the ciphertext routing metadata beyond this
 server.
 
+## Calls — self-hosted LiveKit (v1.3.1)
+
+1-to-1 audio/video calls use LiveKit for the actual media — this
+server only mints the join token, and the ring setup (invite /
+accept / decline / ended / busy) still rides the existing `/ws`
+`signal` frames above, same as before. **Screen share and camera
+share are unrelated and keep using this server's own relay
+(`relay.rs`) above — never LiveKit.**
+
+Zero-cost rule still applies: point `LIVEKIT_URL` at your own
+self-hosted `livekit-server` (Docker image or static binary, free,
+open source — https://github.com/livekit/livekit), not LiveKit
+Cloud. A minimal self-hosted LiveKit needs only a `keys.yaml` (or
+`--keys` CLI flag) with one API key/secret pair and, if it's behind
+NAT, a `turn`/`rtc` port range opened.
+
+```bash
+# Example: a tiny self-hosted LiveKit on the same VPS
+docker run -d --name livekit --network host \
+  -e LIVEKIT_KEYS="devkey: devsecret" \
+  livekit/livekit-server --node-ip <your-vps-public-ip>
+```
+
+Then set on the Buraq server:
+
+```
+LIVEKIT_API_KEY=devkey
+LIVEKIT_API_SECRET=devsecret
+LIVEKIT_URL=wss://your-domain-or-ip:7880
+```
+
+`POST /calls/token` (Bearer auth): body `{"room": "..."}` (the app
+also sends `room_name`/`participant`/`identity`/`display_name`/
+`username`/`is_video`/`video`/`kind` as aliases — only `room` is
+read; identity and display name always come from the authenticated
+account, never from the request body, so one user can never mint a
+token that impersonates another). Response:
+`{"token": "<livekit JWT>", "url": "<LIVEKIT_URL>", "room": "...", "identity": "..."}`.
+Without all three `LIVEKIT_*` env vars set, the route returns
+`503 {"error":"calls are not configured on this server — ..."}`
+instead of silently minting a token for a LiveKit server that
+doesn't exist — the app's call buttons will fail with that message
+until they're set.
+
 ## Deploy — Oracle Cloud Always Free VPS (Ubuntu)
 
 Free tier: ARM Ampere A1, 4 OCPU / 24 GB RAM, 200 GB boot volume.
@@ -442,9 +490,11 @@ buraq-server/
 
 - Real E2EE crypto in the app (Phase 3: Rust crypto core, X3DH +
   Double Ratchet — the server already treats envelopes as opaque).
-- Calls (peer-to-peer WebRTC; the `/ws` `signal` frame carries
-  SDP/ICE). Screen & camera share shipped in v1.3.0 on the
-  built-in relay — see "Screen & camera share" above.
+- Audio/video calls now mint LiveKit tokens from `/calls/token`
+  (v1.3.1) — see "Calls" above; this still requires your own
+  self-hosted LiveKit server, nothing is bundled. Screen & camera
+  share shipped in v1.3.0 on the built-in relay — see "Screen &
+  camera share" above, and never touches LiveKit.
 - Stories (Phase 4: encrypted blobs, 24h expiry — same pattern as
   `/media`, different table).
 - Username change (Phase 4+: 30-day rule; `last_username_change`

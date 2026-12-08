@@ -108,7 +108,8 @@ pub async fn root() -> Json<serde_json::Value> {
                       "/users/:username/avatar", "/users/me/display-name",
                       "/users/me/avatar", "/groups", "/groups/mine",
                       "/groups/:id/messages", "/recovery/start",
-                      "/recovery/verify-phrase", "/recovery/cancel", "/ws", "/media/upload", "/media/:id"]
+                      "/recovery/verify-phrase", "/recovery/cancel", "/calls/token",
+                      "/ws", "/media/upload", "/media/:id"]
     }))
 }
 

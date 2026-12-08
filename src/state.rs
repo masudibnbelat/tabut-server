@@ -11,6 +11,14 @@ pub struct Config {
     pub database_path: String,
     pub media_dir: PathBuf,
     pub token_secret: String,
+    /// Self-hosted LiveKit server for 1-1 audio/video calls (v1.3.1).
+    /// `None` when unset — /calls/token then returns 503 rather than
+    /// minting a token for a LiveKit server that does not exist.
+    /// Screen/camera share never reads these; it stays on this
+    /// server's own relay (relay.rs).
+    pub livekit_api_key: Option<String>,
+    pub livekit_api_secret: Option<String>,
+    pub livekit_url: Option<String>,
 }
 
 impl Config {
@@ -40,11 +48,32 @@ impl Config {
                 bytes.iter().map(|b| format!("{b:02x}")).collect()
             }
         };
+        let non_empty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let livekit_api_key = non_empty("LIVEKIT_API_KEY");
+        let livekit_api_secret = non_empty("LIVEKIT_API_SECRET");
+        let livekit_url = non_empty("LIVEKIT_URL");
+        if livekit_api_key.is_none() || livekit_api_secret.is_none() || livekit_url.is_none() {
+            tracing::warn!(
+                "LIVEKIT_API_KEY / LIVEKIT_API_SECRET / LIVEKIT_URL not fully set — \
+                 /calls/token will return 503 and the app's audio/video call \
+                 buttons will fail until all three are set to your self-hosted \
+                 LiveKit server's values. Screen/camera share is unaffected \
+                 (it never uses LiveKit)."
+            );
+        }
         Self {
             port,
             database_path,
             media_dir,
             token_secret,
+            livekit_api_key,
+            livekit_api_secret,
+            livekit_url,
         }
     }
 }

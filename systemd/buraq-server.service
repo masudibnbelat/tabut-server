@@ -28,6 +28,13 @@ Environment=DATABASE_PATH=/opt/buraq-server/data/buraq.db
 Environment=MEDIA_DIR=/opt/buraq-server/data/media
 Environment=TOKEN_SECRET=CHANGE_ME_GENERATE_WITH_openssl_rand_-hex_32
 Environment=RUST_LOG=info
+# Calls (v1.3.1): set these three to your own self-hosted LiveKit
+# server to turn on audio/video call tokens (/calls/token). Leave
+# unset and calls return 503; screen/camera share is unaffected
+# either way (it never uses LiveKit). See README.md "Calls".
+#Environment=LIVEKIT_API_KEY=CHANGE_ME
+#Environment=LIVEKIT_API_SECRET=CHANGE_ME
+#Environment=LIVEKIT_URL=wss://CHANGE_ME
 ExecStart=/opt/buraq-server/buraq-server
 Restart=on-failure
 RestartSec=5
