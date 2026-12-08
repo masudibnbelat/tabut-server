@@ -647,11 +647,22 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     .map(|u| u.id)
                     .ok_or_else(|| ApiError::not_found("no such username"))?
             };
-            let signal_kind = value
+            let raw_signal_kind = value
                 .get("payload")
                 .and_then(|p| p.get("kind"))
                 .and_then(|k| k.as_str())
                 .unwrap_or("");
+            // The Kotlin app signals calls with livekit-* kinds while
+            // this server's pending-call / push-to-ring logic keys off
+            // offer/hangup/decline. Normalise here so a Kotlin invite
+            // to an offline callee is held + pushed exactly like an
+            // offer. The forwarded payload keeps its original kind.
+            let signal_kind = match raw_signal_kind {
+                "livekit-invite" => "offer",
+                "livekit-ended" => "hangup",
+                "livekit-decline" | "livekit-busy" => "decline",
+                other => other,
+            };
             let is_video = value
                 .get("payload")
                 .and_then(|p| p.get("isVideo"))
