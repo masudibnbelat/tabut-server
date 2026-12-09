@@ -138,7 +138,7 @@ pub fn backfill_story_thumbs(conn: &Connection, media_dir: &std::path::Path) {
     let rows: Vec<(String, String)> = match conn
         .prepare(
             "SELECT id, media_path FROM stories \
-             WHERE kind = 'photo' AND media_path IS NOT NULL",
+             WHERE kind = 'photo' AND media_path IS NOT NULL AND key_envelope IS NULL",
         )
         .and_then(|mut stmt| {
             stmt.query_map([], |row| {
@@ -210,6 +210,25 @@ pub fn ensure_story_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
          );
          CREATE INDEX IF NOT EXISTS idx_story_views_story ON story_views(story_id);",
     )?;
+    // v1.3.7: end-to-end encrypted stories. The client encrypts
+    // the story text and media key for every viewer (plus
+    // itself) and stores the opaque envelope here; the server
+    // never sees readable story text or media keys. Media bytes
+    // are uploaded already encrypted.
+    let has_envelope: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(stories)")?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for col in cols {
+            if col? == "key_envelope" {
+                found = true;
+            }
+        }
+        found
+    };
+    if !has_envelope {
+        conn.execute("ALTER TABLE stories ADD COLUMN key_envelope TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -282,6 +301,7 @@ struct StoryRow {
     visibility: String,
     created_at: i64,
     expires_at: i64,
+    key_envelope: Option<String>,
 }
 
 fn row_to_story(row: &rusqlite::Row) -> rusqlite::Result<StoryRow> {
@@ -294,13 +314,14 @@ fn row_to_story(row: &rusqlite::Row) -> rusqlite::Result<StoryRow> {
         visibility: row.get(5)?,
         created_at: row.get(6)?,
         expires_at: row.get(7)?,
+        key_envelope: row.get(8)?,
     })
 }
 
 fn get_story(conn: &Connection, id: &str) -> Result<Option<StoryRow>, rusqlite::Error> {
     use rusqlite::OptionalExtension;
     conn.query_row(
-        "SELECT id, author_user_id, kind, text, media_path, visibility, created_at, expires_at
+        "SELECT id, author_user_id, kind, text, media_path, visibility, created_at, expires_at, key_envelope
          FROM stories WHERE id = ?1",
         params![id],
         row_to_story,
@@ -363,6 +384,9 @@ fn story_json(
         "author_has_avatar": has_avatar,
         "kind": story.kind,
         "text": story.text,
+        // Opaque to the server: per-viewer wrapped keys + the
+        // encrypted story text (v1.3.7).
+        "key_envelope": story.key_envelope,
         "media_url": story.media_path.as_ref().map(|_| format!("/stories/{}/media", story.id)),
         "visibility": story.visibility,
         "created_at": story.created_at,
@@ -389,6 +413,12 @@ pub struct CreateStoryReq {
     pub visible_to: Vec<String>,
     #[serde(default)]
     pub media_id: Option<String>,
+    /// End-to-end encryption envelope (v1.3.7): the story text
+    /// and media key wrapped per viewer. Opaque here; when
+    /// present the stored `text` is empty and media bytes are
+    /// ciphertext.
+    #[serde(default)]
+    pub key_envelope: Option<String>,
 }
 
 pub async fn create_story(
@@ -416,13 +446,25 @@ pub async fn create_story(
         ));
     }
     let text = req.text.trim().to_string();
-    if kind == "text" {
+    // Encrypted stories (v1.3.7) carry their text inside the
+    // envelope, so the readable text field stays empty.
+    let key_envelope: Option<String> = match &req.key_envelope {
+        Some(env) if !env.trim().is_empty() => {
+            if env.len() > 200_000 {
+                return Err(ApiError::bad_request("key_envelope too large"));
+            }
+            Some(env.trim().to_string())
+        }
+        _ => None,
+    };
+    if kind == "text" && key_envelope.is_none() {
         if text.is_empty() || text.chars().count() > STORY_TEXT_MAX_CHARS {
             return Err(ApiError::bad_request(
                 "text stories need 1..=200 characters",
             ));
         }
     }
+    let text = if key_envelope.is_some() { String::new() } else { text };
     if kind != "text" && req.media_id.is_none() {
         return Err(ApiError::bad_request(
             "photo/video stories need a media_id from POST /media/upload",
@@ -518,8 +560,10 @@ pub async fn create_story(
         // v1.1.3: photo derivatives — a 360px thumb for the grid
         // plus a 960px-capped full file (see make_photo_derivatives).
         // Derivatives never fail the post: undecodable bytes are
-        // stored as-is with no thumb.
-        if kind == "photo" {
+        // stored as-is with no thumb. Encrypted photos (v1.3.7)
+        // skip derivatives entirely — the bytes are ciphertext
+        // and the client makes its own thumbnails after decrypt.
+        if kind == "photo" && key_envelope.is_none() {
             let (full, thumb) = make_photo_derivatives(&bytes);
             std::fs::write(dir.join(format!("{story_id}.bin")), &full)
                 .map_err(|_| ApiError::internal("could not store story media"))?;
@@ -538,8 +582,8 @@ pub async fn create_story(
     let created = {
         let db = state.db.lock().await;
         db.execute(
-            "INSERT INTO stories (id, author_user_id, kind, text, media_path, visibility, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO stories (id, author_user_id, kind, text, media_path, visibility, created_at, expires_at, key_envelope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 story_id,
                 user_id,
@@ -549,6 +593,7 @@ pub async fn create_story(
                 visibility,
                 now,
                 expires_at,
+                key_envelope,
             ],
         )?;
         for uid in &audience_ids {
@@ -583,7 +628,7 @@ pub async fn list_feed(
     let db = state.db.lock().await;
     let rows = {
         let mut stmt = db.prepare(
-            "SELECT id, author_user_id, kind, text, media_path, visibility, created_at, expires_at
+            "SELECT id, author_user_id, kind, text, media_path, visibility, created_at, expires_at, key_envelope
              FROM stories WHERE expires_at > ?1 ORDER BY created_at DESC LIMIT 200",
         )?;
         let x = stmt
