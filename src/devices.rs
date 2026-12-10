@@ -37,7 +37,8 @@
 //! The legacy /prekeys/* and /keys/* endpoints are untouched.
 
 use crate::{
-    db::{self, Device},
+    auth,
+    db::{self, Device, PendingLink},
     errors::ApiError,
     handlers::require_auth,
     state::AppState,
@@ -300,6 +301,239 @@ pub async fn approve_device(
     })))
 }
 
+// ---- QR-first linking (server 1.5.4) --------------------------------------
+//
+// The web landing page shows a REAL link QR before anyone logs
+// in (WhatsApp-style). Flow:
+//   1. Web generates device_id + identity, POST /link/start
+//      (no auth) -> server stores a pending link and returns a
+//      one-time `code` (192-bit, 3-minute life).
+//   2. Web renders `tabut://link-device/<device_id>?name=...&code=<code>`
+//      and polls GET /link/status?code=... .
+//   3. Phone scans, confirms, POST /link/approve {code, device_id}
+//      (authed as the owner) -> the device row is created already
+//      approved, and a normal session token is parked on the
+//      pending link.
+//   4. The web's next status poll collects {username, token}
+//      exactly once (the row is deleted as it is handed over),
+//      saves the session, and lands in /home already linked.
+// The password login + /devices/register flow above is unchanged
+// and still works as the fallback.
+
+/// How long a QR link code stays scannable.
+pub const LINK_TTL_SECS: i64 = 180;
+
+#[derive(Deserialize)]
+pub struct LinkStartReq {
+    pub device_id: String,
+    pub name: Option<String>,
+    pub platform: Option<String>,
+    pub public_key: String,
+}
+
+/// POST /link/start — begin a QR-first link (no auth: nobody is
+/// logged in yet — that is the point). The device_id must be
+/// free: a 409 tells the web its stored device belongs to
+/// someone else, so it resets its local identity and retries.
+pub async fn link_start(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<LinkStartReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    rate_limited(
+        &state,
+        &format!("{}:link:start", client_ip(addr)),
+        20,
+        Duration::from_secs(3600),
+        "link attempts",
+    )?;
+    let device_id = req.device_id.trim().to_string();
+    if !valid_device_id(&device_id) {
+        return Err(ApiError::bad_request(
+            "device_id must be 4..=64 [A-Za-z0-9_-] characters",
+        ));
+    }
+    valid_public_key(&req.public_key)?;
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let platform = req
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>());
+    let now = chrono::Utc::now().timestamp();
+    let db = state.db.lock().await;
+    db::cleanup_pending_links(&db, now)?;
+    if db::get_device(&db, &device_id)?.is_some() {
+        return Err(ApiError::conflict("device_id is already registered"));
+    }
+    // One live code per device: refreshing the QR replaces it.
+    db::delete_pending_links_for_device(&db, &device_id)?;
+    let code = generate_device_id();
+    db::create_pending_link(
+        &db,
+        &PendingLink {
+            code: code.clone(),
+            device_id: device_id.clone(),
+            name,
+            platform,
+            public_key: req.public_key.trim().to_string(),
+            created_at: now,
+            expires_at: now + LINK_TTL_SECS,
+            approved_user_id: None,
+            approved_username: None,
+            token: None,
+            token_expires_at: None,
+            approved_at: None,
+        },
+    )?;
+    tracing::info!(device_id = %device_id, "link started (waiting for phone scan)");
+    Ok(Json(json!({
+        "code": code,
+        "device_id": device_id,
+        "expires_in": LINK_TTL_SECS,
+    })))
+}
+
+/// GET /link/status?code=... — the web polls this while its QR
+/// is on screen. Waiting -> {"status":"waiting"}. Approved ->
+/// the session, handed over exactly once (row deleted). Expired
+/// -> 410 so the web draws a fresh QR; unknown code -> 404.
+pub async fn link_status(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    rate_limited(
+        &state,
+        &format!("{}:link:status", client_ip(addr)),
+        120,
+        Duration::from_secs(60),
+        "link status checks",
+    )?;
+    let code = query
+        .get("code")
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| ApiError::bad_request("code is required"))?;
+    let now = chrono::Utc::now().timestamp();
+    let db = state.db.lock().await;
+    db::cleanup_pending_links(&db, now)?;
+    let link = db::get_pending_link(&db, &code)?
+        .ok_or_else(|| ApiError::not_found("link code not found"))?;
+    if link.approved_user_id.is_none() {
+        if now > link.expires_at {
+            db::delete_pending_link(&db, &code)?;
+            return Err(ApiError::gone("link code expired"));
+        }
+        return Ok(Json(json!({ "status": "waiting" })));
+    }
+    // Approved: hand the session over once, then forget the row.
+    let payload = json!({
+        "status": "approved",
+        "username": link.approved_username,
+        "user_id": link.approved_user_id,
+        "token": link.token,
+        "expires_at": link.token_expires_at,
+        "device_id": link.device_id,
+    });
+    db::delete_pending_link(&db, &code)?;
+    tracing::info!(device_id = %link.device_id, "link session collected by web");
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+pub struct LinkApproveReq {
+    pub code: String,
+    pub device_id: String,
+}
+
+/// POST /link/approve — the PHONE calls this after scanning the
+/// landing-page QR and tapping Link. Creates the device already
+/// approved (or approves the caller's existing row) and parks a
+/// fresh session token on the pending link for the web to
+/// collect. Re-scanning the same code as the same owner is a
+/// harmless no-op.
+pub async fn link_approve(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(req): Json<LinkApproveReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    rate_limited(
+        &state,
+        &format!("{}:link:approve", client_ip(addr)),
+        30,
+        Duration::from_secs(60),
+        "device approvals",
+    )?;
+    let user_id = require_auth(&state, &headers, &query)?;
+    let code = req.code.trim().to_string();
+    let device_id = req.device_id.trim().to_string();
+    let now = chrono::Utc::now().timestamp();
+    let db = state.db.lock().await;
+    db::cleanup_pending_links(&db, now)?;
+    let link = db::get_pending_link(&db, &code)?
+        .ok_or_else(|| ApiError::not_found("link code not found"))?;
+    if link.device_id != device_id {
+        return Err(ApiError::bad_request("device_id does not match this link code"));
+    }
+    if let Some(owner) = &link.approved_user_id {
+        if owner == &user_id {
+            return Ok(Json(json!({ "device_id": device_id, "approved": true })));
+        }
+        return Err(ApiError::forbidden("this link code was already used"));
+    }
+    if now > link.expires_at {
+        db::delete_pending_link(&db, &code)?;
+        return Err(ApiError::gone("link code expired — scan the fresh code"));
+    }
+    match db::get_device(&db, &device_id)? {
+        Some(existing) if existing.user_id != user_id => {
+            return Err(ApiError::forbidden("this device belongs to another user"));
+        }
+        Some(_) => {
+            db::approve_device(&db, &device_id)?;
+        }
+        None => {
+            if db::count_devices(&db, &user_id)? >= MAX_DEVICES_PER_USER {
+                return Err(ApiError::conflict(
+                    "too many devices (max 10) — unlink one first",
+                ));
+            }
+            db::create_device(
+                &db,
+                &Device {
+                    device_id: device_id.clone(),
+                    user_id: user_id.clone(),
+                    name: link.name.clone(),
+                    platform: link.platform.clone(),
+                    public_key: link.public_key.clone(),
+                    approved: true,
+                    created_at: now,
+                    last_seen_at: None,
+                },
+            )?;
+        }
+    }
+    let user = db::get_user_by_id(&db, &user_id)?
+        .ok_or_else(|| ApiError::not_found("no such user"))?;
+    let (token, token_expires_at) = auth::issue_token(&state.config.token_secret, &user_id);
+    db::approve_pending_link(&db, &code, &user_id, &user.username, &token, token_expires_at, now)?;
+    db::touch_last_active(&db, &user_id)?;
+    tracing::info!(user_id = %user_id, device_id = %device_id, "approved device via QR-first link");
+    Ok(Json(json!({
+        "device_id": device_id,
+        "approved": true,
+    })))
+}
+
 // ---- Per-device prekeys (mirror of prekeys.rs) ----------------------------
 
 /// One public key in an upload body: {id, public_key}.
@@ -555,6 +789,46 @@ mod tests {
             db::get_device_signed_prekey(&conn, "web-3").unwrap().map(|(id, _)| id),
             Some(2)
         );
+    }
+
+    #[test]
+    fn pending_link_roundtrip_and_cleanup() {
+        let conn = mem_db();
+        let link = db::PendingLink {
+            code: "code-1".to_string(),
+            device_id: "web-9".to_string(),
+            name: Some("Tabut Web".to_string()),
+            platform: Some("web".to_string()),
+            public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            created_at: 1_700_000_000,
+            expires_at: 1_700_000_180,
+            approved_user_id: None,
+            approved_username: None,
+            token: None,
+            token_expires_at: None,
+            approved_at: None,
+        };
+        db::create_pending_link(&conn, &link).unwrap();
+        let got = db::get_pending_link(&conn, "code-1").unwrap().unwrap();
+        assert_eq!(got.device_id, "web-9");
+        assert!(got.approved_user_id.is_none());
+        // Approve once; a second approval must not overwrite.
+        assert!(db::approve_pending_link(&conn, "code-1", "user-1", "alice", "tok", 1_700_100_000, 1_700_000_100).unwrap());
+        assert!(!db::approve_pending_link(&conn, "code-1", "user-2", "bob", "tok2", 1_700_100_000, 1_700_000_101).unwrap());
+        let got = db::get_pending_link(&conn, "code-1").unwrap().unwrap();
+        assert_eq!(got.approved_username.as_deref(), Some("alice"));
+        assert_eq!(got.token.as_deref(), Some("tok"));
+        // Approved but uncollected for >10 min -> cleanup drops it.
+        db::cleanup_pending_links(&conn, 1_700_000_100 + 601).unwrap();
+        assert!(db::get_pending_link(&conn, "code-1").unwrap().is_none());
+        // Expired unapproved links are cleaned too.
+        db::create_pending_link(&conn, &link).unwrap();
+        db::cleanup_pending_links(&conn, 1_700_000_181).unwrap();
+        assert!(db::get_pending_link(&conn, "code-1").unwrap().is_none());
+        // Refreshing a QR replaces the device's older code.
+        db::create_pending_link(&conn, &link).unwrap();
+        db::delete_pending_links_for_device(&conn, "web-9").unwrap();
+        assert!(db::get_pending_link(&conn, "code-1").unwrap().is_none());
     }
 
     #[test]

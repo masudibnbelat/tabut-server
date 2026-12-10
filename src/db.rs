@@ -1231,7 +1231,22 @@ pub fn ensure_device_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
              created_at INTEGER NOT NULL,
              PRIMARY KEY (envelope_id, device_id)
          );
-         CREATE INDEX IF NOT EXISTS idx_device_env_device ON pending_device_envelopes(device_id);",
+         CREATE INDEX IF NOT EXISTS idx_device_env_device ON pending_device_envelopes(device_id);
+         CREATE TABLE IF NOT EXISTS pending_links (
+             code TEXT PRIMARY KEY,
+             device_id TEXT NOT NULL,
+             name TEXT,
+             platform TEXT,
+             public_key TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL,
+             approved_user_id TEXT,
+             approved_username TEXT,
+             token TEXT,
+             token_expires_at INTEGER,
+             approved_at INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_pending_links_device ON pending_links(device_id);",
     )
 }
 
@@ -1333,6 +1348,111 @@ pub fn approve_device(conn: &Connection, device_id: &str) -> Result<bool, rusqli
         params![device_id],
     )?;
     Ok(n > 0)
+}
+
+/// One QR-first link attempt (server 1.5.4): the web shows a QR
+/// before anyone logs in; the phone's approval turns this row
+/// into a real approved device plus a one-time session token the
+/// web collects by polling /link/status.
+#[derive(Debug, Clone)]
+pub struct PendingLink {
+    pub code: String,
+    pub device_id: String,
+    pub name: Option<String>,
+    pub platform: Option<String>,
+    pub public_key: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub approved_user_id: Option<String>,
+    pub approved_username: Option<String>,
+    pub token: Option<String>,
+    pub token_expires_at: Option<i64>,
+    pub approved_at: Option<i64>,
+}
+
+fn row_to_pending_link(row: &rusqlite::Row) -> rusqlite::Result<PendingLink> {
+    Ok(PendingLink {
+        code: row.get(0)?,
+        device_id: row.get(1)?,
+        name: row.get(2)?,
+        platform: row.get(3)?,
+        public_key: row.get(4)?,
+        created_at: row.get(5)?,
+        expires_at: row.get(6)?,
+        approved_user_id: row.get(7)?,
+        approved_username: row.get(8)?,
+        token: row.get(9)?,
+        token_expires_at: row.get(10)?,
+        approved_at: row.get(11)?,
+    })
+}
+
+const PENDING_LINK_COLS: &str = "code, device_id, name, platform, public_key, created_at, expires_at, approved_user_id, approved_username, token, token_expires_at, approved_at";
+
+pub fn create_pending_link(conn: &Connection, link: &PendingLink) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        &format!("INSERT INTO pending_links ({PENDING_LINK_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, NULL, NULL)"),
+        params![
+            link.code,
+            link.device_id,
+            link.name,
+            link.platform,
+            link.public_key,
+            link.created_at,
+            link.expires_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_pending_link(conn: &Connection, code: &str) -> Result<Option<PendingLink>, rusqlite::Error> {
+    conn.query_row(
+        &format!("SELECT {PENDING_LINK_COLS} FROM pending_links WHERE code = ?1"),
+        params![code],
+        row_to_pending_link,
+    )
+    .optional()
+}
+
+pub fn approve_pending_link(
+    conn: &Connection,
+    code: &str,
+    user_id: &str,
+    username: &str,
+    token: &str,
+    token_expires_at: i64,
+    now: i64,
+) -> Result<bool, rusqlite::Error> {
+    let n = conn.execute(
+        "UPDATE pending_links SET approved_user_id = ?2, approved_username = ?3, token = ?4, token_expires_at = ?5, approved_at = ?6 WHERE code = ?1 AND approved_user_id IS NULL",
+        params![code, user_id, username, token, token_expires_at, now],
+    )?;
+    Ok(n > 0)
+}
+
+pub fn delete_pending_link(conn: &Connection, code: &str) -> Result<(), rusqlite::Error> {
+    conn.execute("DELETE FROM pending_links WHERE code = ?1", params![code])?;
+    Ok(())
+}
+
+/// Drop a device's older link attempts (the web refreshes its QR
+/// with a fresh code for the same device).
+pub fn delete_pending_links_for_device(conn: &Connection, device_id: &str) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM pending_links WHERE device_id = ?1",
+        params![device_id],
+    )?;
+    Ok(())
+}
+
+/// Housekeeping: expired links, plus approved links whose token
+/// was never collected (10 minutes is plenty for one poll).
+pub fn cleanup_pending_links(conn: &Connection, now: i64) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM pending_links WHERE expires_at < ?1 OR (approved_at IS NOT NULL AND approved_at < ?1 - 600)",
+        params![now],
+    )?;
+    Ok(())
 }
 
 /// Delete a device and everything that belongs to it (its prekeys

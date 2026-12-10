@@ -103,7 +103,7 @@ pub async fn root() -> Json<serde_json::Value> {
         "phase": 1,
         "status": "ok",
         "description": "Axum relay only — it delivers encrypted envelopes, it never reads messages.",
-        "endpoints": ["/health", "/app/latest", "/register", "/login", "/users/:username/exists",
+        "endpoints": ["/health", "/app/latest", "/link/start", "/link/status", "/link/approve", "/register", "/login", "/users/:username/exists",
                       "/users/:username/public-key", "/users/:username/profile",
                       "/users/:username/avatar", "/users/me/display-name",
                       "/users/me/avatar", "/groups", "/groups/mine",

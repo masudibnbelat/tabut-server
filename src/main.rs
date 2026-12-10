@@ -295,6 +295,12 @@ async fn main() {
         .route("/devices/:device_id/approve", post(devices::approve_device))
         .route("/devices/:device_id/prekeys", post(devices::upload_device_prekeys).get(devices::fetch_device_bundle))
         .route("/users/:username/devices", get(devices::list_user_devices))
+        // QR-first linking (v1.5.4): the web landing QR works
+        // before login — /link/start + /link/status are the
+        // unauthenticated halves, /link/approve is the phone's.
+        .route("/link/start", post(devices::link_start))
+        .route("/link/status", get(devices::link_status))
+        .route("/link/approve", post(devices::link_approve))
         .route("/stories/:id/thumb", get(stories::get_story_thumb))
         .route("/stories/:id", axum::routing::delete(stories::delete_story))
         .route("/share/create", post(share::create_share))
