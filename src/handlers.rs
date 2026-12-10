@@ -124,8 +124,17 @@ pub async fn health() -> Json<serde_json::Value> {
 // APK list). Browsers asking api.github.com directly hit GitHub's
 // per-IP unauthenticated rate limit (60/hour) and the download card
 // errors out. So the server asks GitHub once, caches the answer for
-// an hour, and serves it to every visitor. Release info is public;
-// nothing private is involved. Repo overridable via GITHUB_RELEASE_REPO.
+// five minutes, and serves it to every visitor. Release info is
+// public; nothing private is involved. Repo overridable via
+// GITHUB_RELEASE_REPO.
+//
+// The lookup goes through github.com's own web routes first
+// (server 1.5.5): /releases/latest redirects to the newest tag and
+// /releases/expanded_assets/<tag> lists its files. Those routes
+// have no API rate limit — the REST API from a shared host IP is
+// rate-limited often enough that the cached answer went stale for
+// hours (the landing card kept showing v3.8.1 after v3.8.2). The
+// REST API stays as the fallback.
 // ---------------------------------------------------------------------------
 
 static RELEASE_CACHE: std::sync::OnceLock<
@@ -136,16 +145,98 @@ fn release_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, serd
     RELEASE_CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-async fn fetch_latest_release() -> Result<serde_json::Value, String> {
-    let repo = std::env::var("GITHUB_RELEASE_REPO")
+fn release_repo() -> String {
+    std::env::var("GITHUB_RELEASE_REPO")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "masudibnbelat/tabut".to_string());
-    let client = reqwest::Client::builder()
+        .unwrap_or_else(|| "masudibnbelat/tabut".to_string())
+}
+
+/// Newest release via github.com web routes (no API rate limit):
+/// /releases/latest redirects to /releases/tag/<tag>, and
+/// /releases/expanded_assets/<tag> lists the release files.
+async fn fetch_latest_release_web(client: &reqwest::Client, repo: &str) -> Result<serde_json::Value, String> {
+    let no_redirect = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
+    let res = no_redirect
+        .get(format!("https://github.com/{repo}/releases/latest"))
+        .header(header::USER_AGENT, "tabut-server")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let location = res
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let tag = location
+        .rsplit("/releases/tag/")
+        .next()
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_string();
+    if tag.is_empty() || tag.contains('/') {
+        return Err(format!("github latest redirect: {}", res.status()));
+    }
+    let res = client
+        .get(format!("https://github.com/{repo}/releases/expanded_assets/{tag}"))
+        .header(header::USER_AGENT, "tabut-server")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("github expanded assets: {}", res.status()));
+    }
+    let html = res.text().await.map_err(|e| e.to_string())?;
+    let needle = format!("/{repo}/releases/download/{tag}/");
+    let mut names: Vec<String> = Vec::new();
+    for part in html.split(&needle).skip(1) {
+        let name: String = part.chars().take_while(|c| *c != '"' && *c != '<').collect();
+        let name = name.trim().to_string();
+        if name.ends_with(".apk") && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return Err("github release has no APK assets".to_string());
+    }
+    let mut assets: Vec<serde_json::Value> = Vec::new();
+    for name in names {
+        let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+        // Exact byte size via a 1-byte range request (the
+        // Content-Range total); 0 when GitHub will not say
+        // (the card still links).
+        let size = match client
+            .get(&url)
+            .header(header::USER_AGENT, "tabut-server")
+            .header(header::RANGE, "bytes=0-0")
+            .send()
+            .await
+        {
+            Ok(r) => r
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or_else(|| r.content_length().unwrap_or(0)),
+            Err(_) => 0,
+        };
+        assets.push(json!({
+            "name": name,
+            "size": size,
+            "browser_download_url": url,
+        }));
+    }
+    Ok(json!({ "tag_name": tag, "assets": assets }))
+}
+
+async fn fetch_latest_release_api(client: &reqwest::Client, repo: &str) -> Result<serde_json::Value, String> {
     let res = client
         .get(format!("https://api.github.com/repos/{repo}/releases/latest"))
         .header(header::USER_AGENT, "tabut-server")
@@ -189,8 +280,22 @@ async fn fetch_latest_release() -> Result<serde_json::Value, String> {
     Ok(json!({ "tag_name": tag, "assets": assets }))
 }
 
+async fn fetch_latest_release() -> Result<serde_json::Value, String> {
+    let repo = release_repo();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    match fetch_latest_release_web(&client, &repo).await {
+        Ok(value) => Ok(value),
+        Err(web_err) => fetch_latest_release_api(&client, &repo)
+            .await
+            .map_err(|api_err| format!("web: {web_err}; api: {api_err}")),
+    }
+}
+
 pub async fn app_latest() -> (StatusCode, Json<serde_json::Value>) {
-    const TTL: Duration = Duration::from_secs(3600);
+    const TTL: Duration = Duration::from_secs(300);
     if let Ok(guard) = release_cache().lock() {
         if let Some((at, value)) = guard.as_ref() {
             if at.elapsed() < TTL {
