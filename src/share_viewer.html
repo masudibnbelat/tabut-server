@@ -117,6 +117,16 @@
         border-radius: 999px; padding: 4px 10px; display: none;
       }
       footer .chip.on { display: inline-block; }
+      .netdot {
+        width: 10px; height: 10px; border-radius: 50%;
+        display: inline-block; flex: none;
+        background: #ffc107; border: 1px solid rgba(255,255,255,.35);
+        transition: background .3s;
+      }
+      .netdot.good { background: #34c759; }
+      .netdot.slow { background: #ffc107; }
+      .netdot.bad { background: #e5484d; animation: netpulse .65s ease-in-out infinite alternate; }
+      @keyframes netpulse { from { opacity: 1; } to { opacity: .35; } }
     </style>
   </head>
   <body>
@@ -143,6 +153,7 @@
       </div>
     </main>
     <footer>
+      <span class="netdot slow" id="netDot" title="Network quality"></span>
       <span id="statusLine">Connecting…</span>
       <span class="chip" id="lockChip" title="This share is end-to-end encrypted. The server cannot see or hear it.">🔒 End-to-end encrypted</span>
       <span class="chip" id="micChip">Host mic off</span>
@@ -173,6 +184,7 @@
         panelTitle: document.getElementById("panelTitle"),
         panelText: document.getElementById("panelText"),
         reconnect: document.getElementById("reconnectBtn"),
+        netDot: document.getElementById("netDot"),
         status: document.getElementById("statusLine"),
         micChip: document.getElementById("micChip"),
         camOff: document.getElementById("camOff"),
@@ -196,6 +208,36 @@
       var nextAudioTime = 0;
       var muted = false;
       var decryptFails = 0;
+      // Auto-reconnect: a dropped socket rejoins with
+      // backoff for as long as the share is live — only an
+      // "ended" frame or a fatal link error stops it.
+      var reconnectAttempts = 0;
+      var reconnectTimer = null;
+      var hostAway = false;
+      var lastFrameAt = 0;
+
+      function setDot(state) { els.netDot.className = "netdot " + state; }
+      setInterval(function () {
+        if (finished) { setDot("bad"); return; }
+        if (!ws || ws.readyState !== WebSocket.OPEN || hostAway) { setDot("bad"); return; }
+        var age = Date.now() - lastFrameAt;
+        if (!lastFrameAt) setDot("slow");
+        else if (age < 2500) setDot("good");
+        else if (age < 6000) setDot("slow");
+        else setDot("bad");
+      }, 1000);
+
+      function scheduleReconnect() {
+        if (finished || reconnectTimer) return;
+        var delay = Math.min(15000, 1000 * Math.pow(2, Math.min(reconnectAttempts, 4)));
+        reconnectAttempts++;
+        setStatus("Reconnecting…");
+        showPanel("Connection lost", "Reconnecting to the live share…", true, false);
+        reconnectTimer = setTimeout(function () {
+          reconnectTimer = null;
+          if (!finished) connect();
+        }, delay);
+      }
       // Which AAD spelling decrypted successfully, per frame kind
       // (0 = numeric kind "1"/"2", 1 = name "video"/"audio").
       // The protocol writes the AAD as "roomId|kind|seq"; trying
@@ -372,6 +414,7 @@
         if (finished || !key) return;
         var frame = parseFrame(buffer);
         if (!frame) return;
+        lastFrameAt = Date.now();
         if (frame.kind === 1) {
           queueVideo(frame);
         } else {
@@ -389,12 +432,42 @@
           kindName = msg.kind === "camera" ? "camera" : "screen";
           hostName = msg.host_username || hostName;
           els.kind.textContent = kindName === "camera" ? "Camera share" : "Screen share";
-          showPanel("Waiting for the host…",
-            (hostName ? hostName + " " : "The host ") + "has not started sending yet. This page updates by itself.",
+          reconnectAttempts = 0;
+          if (gotFrame && !hostAway) {
+            // Rejoined after a drop: the picture is already
+            // up, so go straight back to watching.
+            hidePanel();
+            els.badge.className = "badge on";
+            setStatus(hostName ? "Watching " + hostName : "Live");
+          } else {
+            showPanel("Waiting for the host…",
+              (hostName ? hostName + " " : "The host ") + "has not started sending yet. This page updates by itself.",
+              true, false);
+            setStatus("Connected — waiting for frames");
+          }
+        } else if (msg.type === "host-reconnecting") {
+          hostAway = true;
+          showPanel("Host reconnecting…",
+            "The host's connection dropped. The share resumes by itself when they are back.",
             true, false);
-          setStatus("Connected — waiting for frames");
+          setStatus("Host reconnecting…");
+        } else if (msg.type === "host-back") {
+          hostAway = false;
+          lastFrameAt = Date.now();
+          if (gotFrame) {
+            hidePanel();
+            els.badge.className = "badge on";
+            setStatus(hostName ? "Watching " + hostName : "Live");
+          }
         } else if (msg.type === "error") {
-          showError(msg.message || "The share could not be opened.");
+          var message = msg.message || "The share could not be opened.";
+          if (/too many attempts/i.test(message)) {
+            // Rate-limited handshake: wait it out and retry.
+            reconnectAttempts = 4;
+            scheduleReconnect();
+          } else {
+            showError(message);
+          }
         } else if (msg.type === "ended") {
           showEnded(msg.message);
         } else if (msg.type === "peer-media") {
@@ -425,14 +498,12 @@
         };
         ws.onclose = function () {
           if (!finished) {
-            finished = true;
             els.badge.className = "badge";
-            showPanel("Connection lost", "The live connection closed. Reconnect to keep watching.", false, true);
-            setStatus("Disconnected");
             stopAudio();
+            scheduleReconnect();
           }
         };
-        ws.onerror = function () { setStatus("Connection problem…"); };
+        ws.onerror = function () { if (!finished) setStatus("Connection problem…"); };
       }
 
       async function init() {

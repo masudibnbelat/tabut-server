@@ -228,12 +228,20 @@ impl FcmClient {
             }
         };
         let data_map = sanitize_fcm_data(data);
+        // A call push is worthless after the ring window:
+        // give it a 45s TTL so FCM drops it instead of
+        // ringing a phone for a call that already ended.
+        let is_call = data.iter().any(|(k, v)| k == "type" && v == "call");
         let payload = serde_json::json!({
             "message": {
                 "token": device_token,
                 "notification": { "title": title, "body": body },
                 "data": data_map,
-                "android": { "priority": "HIGH" },
+                "android": if is_call {
+                    serde_json::json!({ "priority": "HIGH", "ttl": "45s" })
+                } else {
+                    serde_json::json!({ "priority": "HIGH" })
+                },
             }
         });
         let url = FCM_SEND_URL.replace("{project}", project);

@@ -1,0 +1,49 @@
+# Tabut self-hosted LiveKit — config that works on mobile networks.
+#
+# Why this file exists: on mobile data (carrier NAT), two phones
+# usually cannot reach each other directly — call media must go
+# through a TURN relay. Without TURN, calls ring but never
+# connect, or fail at once. This config turns on LiveKit's
+# built-in TURN server, including TURN over TLS on port 443,
+# which passes through carrier networks that block UDP.
+#
+# IMPORTANT — where this can run: it needs a host where you
+# control the ports below (a small VPS is enough). Render web
+# services expose only one HTTP port and no UDP, so TURN/TLS
+# cannot run there. If the LiveKit server stays on Render,
+# mobile-network calls will keep failing no matter what the
+# app does — move LiveKit to a VPS with this config, or point
+# LIVEKIT_URL at LiveKit Cloud (its free tier includes
+# TURN/TLS) and keep everything else the same.
+#
+# Ports to open on the host firewall:
+#   7880/tcp   LiveKit signaling (put HTTPS/WSS in front, or
+#              use the tls section below)
+#   7881/tcp   ICE over TCP (fallback when UDP is blocked)
+#   50000-60000/udp  WebRTC media
+#   3478/udp   TURN (UDP)
+#   443/tcp    TURN over TLS (needs the certificate below)
+#
+# Then set on the Tabut server (Render env):
+#   LIVEKIT_URL=wss://<your-livekit-domain>
+#   LIVEKIT_API_KEY=<key from keys below>
+#   LIVEKIT_API_SECRET=<secret from keys below>
+
+port: 7880
+
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  use_external_ip: true
+
+turn:
+  enabled: true
+  domain: <your-livekit-domain>
+  udp_port: 3478
+  tls_port: 443
+  cert_file: /etc/livekit/fullchain.pem
+  key_file: /etc/livekit/privkey.pem
+
+keys:
+  <your-api-key>: <your-api-secret>

@@ -39,9 +39,11 @@
 //!   for a viewer…" while the PC was already watching) — plus
 //!   `{"type":"peer-joined","username":"..."}` and
 //!   `{"type":"peer-left","username":"..."}` for app viewers.
-//!   Viewers get
-//!   `{"type":"ended","message":"..."}` when the host disconnects
-//!   or the session is revoked.
+//!   Viewers get `{"type":"host-reconnecting"}` when the
+//!   host's socket drops and `{"type":"host-back"}` when it
+//!   rejoins; `{"type":"ended","message":"..."}` arrives
+//!   when the session is revoked or the host stays gone
+//!   past the reconnect grace (v1.3.9).
 //! * Binary frames are OPAQUE to this server:
 //!   `[kind u8: 1=video, 2=audio][seq u32 BE][nonce 12]
 //!   [AES-256-GCM ciphertext]`. The server prepends one
@@ -61,11 +63,13 @@
 //! overwritten by the newest one, so the picture stays
 //! near-live instead of playing a stale backlog.
 //!
-//! One host per room: a second host gets "share already live".
-//! A viewer may join before the host's relay socket connects
-//! (the session row already exists); the room shell waits, and
-//! the host learns about waiting viewers when it connects. The
-//! host disconnecting ends the room for everyone.
+//! One host per room: a different second host gets "share
+//! already live"; the same host reconnecting replaces its
+//! stale connection. A viewer may join before the host's
+//! relay socket connects (the session row already exists);
+//! the room shell waits, and the host learns about waiting
+//! viewers when it connects. A host socket drop starts the
+//! reconnect grace instead of ending the room (v1.3.9).
 
 use crate::{auth, db, errors::ApiError, state::AppState};
 use axum::{
@@ -100,6 +104,13 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Text frames are tiny control JSON; anything bigger is junk.
 const MAX_TEXT_FRAME: usize = 8 * 1024;
+/// How long a room survives its host's socket dropping.
+/// The host app retries its relay connection with backoff
+/// for as long as the share is live, so a network outage
+/// inside this window resumes the share instead of ending
+/// it; only a host gone for the full grace ends the room
+/// (and the session, so the link dies with it).
+const HOST_GRACE: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RelayRole {
@@ -146,6 +157,9 @@ pub struct RelayRoom {
     pub host: Option<RelayConn>,
     pub viewers: Vec<RelayConn>,
     pub web_viewers: Vec<RelayConn>,
+    /// When the host's socket dropped, while the room waits
+    /// out the reconnect grace. `None` while a host is live.
+    pub host_left_at: Option<tokio::time::Instant>,
 }
 
 impl RelayRoom {
@@ -403,10 +417,17 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
     let mut host_conflict = false;
     {
         let mut rooms = state.relay_rooms.lock().await;
+        // A second host is refused — unless it is the same
+        // host reconnecting over a half-open old socket, in
+        // which case the fresh connection replaces the stale
+        // one (its outbound queue drops, closing its socket;
+        // the stale disconnect then matches no conn_id and
+        // notifies nobody).
         if role == RelayRole::Host
             && rooms
                 .get(&room_id)
-                .map(|r| r.host.is_some())
+                .and_then(|r| r.host.as_ref())
+                .map(|h| h.user_id != conn_user_id)
                 .unwrap_or(false)
         {
             host_conflict = true;
@@ -418,6 +439,7 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
                 host: None,
                 viewers: Vec::new(),
                 web_viewers: Vec::new(),
+                host_left_at: None,
             });
             // The DB row is authoritative for kind/host identity.
             room.kind = kind.clone();
@@ -434,8 +456,22 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
             );
             match role {
                 RelayRole::Host => {
+                    let was_away = room.host_left_at.take().is_some() || room.host.is_some();
                     room.host = Some(conn.clone());
                     sends.push((tx.clone(), ready));
+                    if was_away {
+                        // The host rejoined inside the grace:
+                        // viewers leave their reconnecting
+                        // state and frames flow again.
+                        for viewer in room.viewers.iter().chain(room.web_viewers.iter()) {
+                            sends.push((
+                                viewer.tx.clone(),
+                                RelayOut::Text(
+                                    json!({ "type": "host-back" }).to_string(),
+                                ),
+                            ));
+                        }
+                    }
                     // Viewers who joined before the host connected
                     // are announced now, so the host's viewer chip
                     // and PiP state are right from the first frame.
@@ -457,6 +493,14 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
                         .retain(|c| c.user_id != conn.user_id || c.conn_id == conn.conn_id);
                     room.viewers.push(conn.clone());
                     sends.push((tx.clone(), ready));
+                    if room.host.is_none() && room.host_left_at.is_some() {
+                        sends.push((
+                            tx.clone(),
+                            RelayOut::Text(
+                                json!({ "type": "host-reconnecting" }).to_string(),
+                            ),
+                        ));
+                    }
                     if let Some(host) = &room.host {
                         sends.push((
                             host.tx.clone(),
@@ -471,6 +515,14 @@ async fn handle_relay(socket: WebSocket, state: AppState, user_id: Option<String
                 RelayRole::Web => {
                     room.web_viewers.push(conn.clone());
                     sends.push((tx.clone(), ready));
+                    if room.host.is_none() && room.host_left_at.is_some() {
+                        sends.push((
+                            tx.clone(),
+                            RelayOut::Text(
+                                json!({ "type": "host-reconnecting" }).to_string(),
+                            ),
+                        ));
+                    }
                     // Tell the host a browser is watching, so its
                     // screen stops saying "Waiting for a viewer…"
                     // while the PC preview is already live.
@@ -695,11 +747,15 @@ async fn forward_binary(state: &AppState, room_id: &str, role: RelayRole, data: 
 }
 
 /// Remove this connection from its room and tell whoever needs
-/// to know. Host leaving ends the room; an app viewer leaving
-/// notifies the host (peer-left + viewers); a web viewer
-/// leaving notifies the host with a fresh viewers count. A
-/// connection that was already replaced/removed (conn_id no
-/// longer in the room) notifies nobody.
+/// to know. A host socket dropping no longer ends the room:
+/// viewers get `host-reconnecting` and the room waits out
+/// HOST_GRACE for the host app's reconnect loop (an explicit
+/// Stop revokes the session, which closes the room at once
+/// through close_room). An app viewer leaving notifies the
+/// host (peer-left + viewers); a web viewer leaving notifies
+/// the host with a fresh viewers count. A connection that
+/// was already replaced/removed (conn_id no longer in the
+/// room) notifies nobody.
 async fn on_disconnect(
     state: &AppState,
     room_id: &str,
@@ -708,6 +764,7 @@ async fn on_disconnect(
     username: &str,
 ) {
     let mut sends: Vec<(mpsc::Sender<RelayOut>, RelayOut)> = Vec::new();
+    let mut host_grace: Option<tokio::time::Instant> = None;
     {
         let mut rooms = state.relay_rooms.lock().await;
         let mut remove_room = false;
@@ -720,16 +777,25 @@ async fn on_disconnect(
                         .map(|h| h.conn_id == conn_id)
                         .unwrap_or(false)
                     {
-                        for viewer in room.viewers.iter().chain(room.web_viewers.iter()) {
-                            sends.push((
-                                viewer.tx.clone(),
-                                RelayOut::Text(
-                                    json!({ "type": "ended", "message": "Share ended." })
-                                        .to_string(),
-                                ),
-                            ));
+                        room.host = None;
+                        if room.viewers.is_empty() && room.web_viewers.is_empty() {
+                            // Nobody is waiting: the room can
+                            // go now; a host that returns
+                            // recreates it on join.
+                            remove_room = true;
+                        } else {
+                            let left_at = tokio::time::Instant::now();
+                            room.host_left_at = Some(left_at);
+                            host_grace = Some(left_at);
+                            for viewer in room.viewers.iter().chain(room.web_viewers.iter()) {
+                                sends.push((
+                                    viewer.tx.clone(),
+                                    RelayOut::Text(
+                                        json!({ "type": "host-reconnecting" }).to_string(),
+                                    ),
+                                ));
+                            }
                         }
-                        remove_room = true;
                     }
                 }
                 RelayRole::Viewer => {
@@ -768,6 +834,51 @@ async fn on_disconnect(
     for (target, out) in sends {
         let _ = target.try_send(out);
     }
+    if let Some(left_at) = host_grace {
+        // The host app retries for as long as its share is
+        // live; only a host still gone when the grace runs
+        // out ends the room — and the session with it, so
+        // the link cannot resurrect a share viewers already
+        // saw end.
+        let grace_state = state.clone();
+        let grace_room = room_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(HOST_GRACE).await;
+            let expired = {
+                let mut rooms = grace_state.relay_rooms.lock().await;
+                match rooms.get_mut(&grace_room) {
+                    Some(room)
+                        if room.host.is_none() && room.host_left_at == Some(left_at) =>
+                    {
+                        let ended = json!({ "type": "ended", "message": "Share ended." })
+                            .to_string();
+                        for viewer in room.viewers.iter().chain(room.web_viewers.iter()) {
+                            let _ = viewer.tx.try_send(RelayOut::Text(ended.clone()));
+                        }
+                        rooms.remove(&grace_room);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if expired {
+                crate::share::delete_session_by_room(&grace_state, &grace_room).await;
+                tracing::info!(room_id = %grace_room, "relay host grace expired; share ended");
+            }
+        });
+    }
+}
+
+/// Whether this room currently has a live host relay
+/// connection. The main-socket host-death cleanup consults
+/// this so a share whose relay host is alive is governed by
+/// the relay grace, not by the account socket.
+pub async fn host_connected(state: &AppState, room_id: &str) -> bool {
+    let rooms = state.relay_rooms.lock().await;
+    rooms
+        .get(room_id)
+        .map(|room| room.host.is_some())
+        .unwrap_or(false)
 }
 
 /// Close a room from outside (session revoked, or the host's

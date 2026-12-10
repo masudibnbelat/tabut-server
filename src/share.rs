@@ -348,12 +348,25 @@ pub async fn notify_share_ended(
     }
 }
 
+/// Delete one share session row (the relay host-grace expiry
+/// uses this so a link dies with its room).
+pub async fn delete_session_by_room(state: &AppState, room_id: &str) {
+    let db = state.db.lock().await;
+    let _ = db.execute(
+        "DELETE FROM share_sessions WHERE room_id = ?1",
+        rusqlite::params![room_id],
+    );
+}
+
 /// End every live share hosted by a user — called when their /ws
 /// socket dies (app swiped away / process killed) and does not
 /// come back inside the grace window (ws.rs). The host is gone,
 /// so the session is dead: viewers are told at once and the row
 /// is deleted, so a saved link dies too instead of 404-ing
-/// forever on a frozen screen.
+/// forever on a frozen screen. A room whose relay host
+/// connection is still live is skipped: the relay grace
+/// governs it, so a flapping account socket cannot kill a
+/// share whose media path is healthy (v1.3.9).
 pub async fn end_shares_for_host(state: &AppState, host_user_id: &str) {
     let rooms: Vec<(String, String)> = {
         let db = state.db.lock().await;
@@ -385,18 +398,22 @@ pub async fn end_shares_for_host(state: &AppState, host_user_id: &str) {
             .map(|u| u.username)
             .unwrap_or_default()
     };
+    let mut ended_rooms = 0usize;
     for (room_id, _) in &rooms {
+        if crate::relay::host_connected(state, room_id).await {
+            continue;
+        }
+        ended_rooms += 1;
         notify_share_ended(state, room_id, host_user_id, &host_username).await;
         // v1.3.0: the host is gone, so the relay room must end
         // too — viewers get `ended` and their sockets close
         // instead of freezing on the last frame.
         crate::relay::close_room(state, room_id).await;
+        delete_session_by_room(state, room_id).await;
     }
-    let db = state.db.lock().await;
-    let _ = db.execute(
-        "DELETE FROM share_sessions WHERE host_user_id = ?1",
-        rusqlite::params![host_user_id],
-    );
+    if ended_rooms == 0 {
+        return;
+    }
     tracing::info!(
         user_id = %host_user_id,
         rooms = rooms.len(),

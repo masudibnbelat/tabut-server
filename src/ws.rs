@@ -28,10 +28,10 @@
 //!   `{"type":"signal","to":"<username>","payload":{...}}` (call
 //!   setup SDP/ICE for Phase 3) are forwarded live-only, never stored
 //!   — EXCEPT a call `offer` to an offline peer, which is held as a
-//!   pending call (v0.6.0 push-to-ring, max 30s) and the callee is
+//!   pending call (v0.6.0 push-to-ring, max 45s) and the callee is
 //!   woken with a real FCM `call` push, so the closed phone rings
 //!   instead of only getting a missed call. The caller is answered
-//!   `signal_ringing` and keeps waiting (its 30s timer bounds the
+//!   `signal_ringing` and keeps waiting (its 45s timer bounds the
 //!   wait). A pending call that expires, or is cancelled / hung up
 //!   before the callee connects, becomes a `missed-call` envelope
 //!   (the v1.1.14 shape) + missed-call push; a `decline` from the
@@ -189,7 +189,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
     }
 
     // v0.6.0 push-to-ring: a call offer that arrived while this user
-    // was offline waits in the pending-call store (max 30s). A fresh
+    // was offline waits in the pending-call store (max 45s). A fresh
     // one is forwarded as a live offer frame — same shape as a live
     // offer — so the phone can ring; an expired one becomes a
     // missed call instead of vanishing silently.
@@ -198,7 +198,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
         pending_calls.remove(&user_id)
     };
     if let Some(pc) = pending_call {
-        if pc.created_at.elapsed() < std::time::Duration::from_secs(30) {
+        if pc.created_at.elapsed() < std::time::Duration::from_secs(45) {
             let frame = json!({
                 "type": "signal",
                 "from": pc.from_user_id,
@@ -369,11 +369,17 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String) {
         // viewers now wait up to 30 s for "Share ended" — but
         // they see the honest "Reconnecting…" state meanwhile,
         // and the server's share-bye still ends them.
+        // v1.3.9 — the grace is 600 s, matching the relay
+        // host grace: the host app retries both sockets for
+        // as long as its share is live, so a minutes-long
+        // network outage resumes the share instead of ending
+        // it. end_shares_for_host also skips rooms whose
+        // relay host is still connected.
         if stale {
             let grace_state = state.clone();
             let grace_user = user_id.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
                 let still_gone = {
                     let peers = grace_state.peers.lock().await;
                     !peers.contains_key(&grace_user)
@@ -748,7 +754,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
             }
             if msg_type == "signal" && !live && signal_kind == "offer" {
                 // v0.6.0 push-to-ring: hold the offer for at most
-                // 30s and wake the callee with a real FCM `call`
+                // 45s and wake the callee with a real FCM `call`
                 // push, so the closed phone rings. Do NOT store a
                 // missed-call envelope at offer time — that happens
                 // only if the call expires / is cancelled / hung up.
@@ -790,11 +796,11 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                 // v0.6.3 — SERVER-SIDE no-answer expiry. Before this,
                 // a pending call only became a missed call if the
                 // caller sent cancel/hangup or the callee connected
-                // after 30s: if the caller's app died mid-wait (or
+                // after 45s: if the caller's app died mid-wait (or
                 // its cancel never arrived), the pending call sat in
                 // memory forever and NO missed-call push was ever
                 // sent — the callee saw nothing until they reopened
-                // the app. This task owns the 30s bound: it removes
+                // the app. This task owns the 45s bound: it removes
                 // the pending call ONLY when it is still this exact
                 // call (call_id match), so a callee connect, a
                 // caller cancel, or a newer call replacing this one
@@ -805,7 +811,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     let expiry_to_user_id = to_user_id.clone();
                     let expiry_call_id = call_id.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
                         let expired = {
                             let mut pending_calls =
                                 expiry_state.pending_calls.lock().await;
@@ -828,7 +834,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                             tracing::info!(
                                 user_id = %expiry_to_user_id,
                                 call_id = %expiry_call_id,
-                                "pending call expired (30s, no answer) — stored as missed call"
+                                "pending call expired (45s, no answer) — stored as missed call"
                             );
                         }
                     });
@@ -840,11 +846,25 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     let db = state.db.lock().await;
                     delivery::get_fcm_token(&db, &to_user_id)
                 };
+                // The LiveKit room rides the push too, so the
+                // callee's app can ring (and answer) from the
+                // push alone while its socket reconnects for
+                // the held invite. The room name is not a
+                // secret — joining still needs a server-minted
+                // token, and the call key only ever travels
+                // inside the encrypted invite.
+                let room = value
+                    .get("payload")
+                    .and_then(|p| p.get("room"))
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let data = vec![
                     ("type".to_string(), "call".to_string()),
                     ("from_user".to_string(), from_username.clone()),
                     ("is_video".to_string(), is_video.to_string()),
                     ("call_id".to_string(), call_id.clone()),
+                    ("room".to_string(), room),
                     (
                         "chat_id".to_string(),
                         format!("live-{from_username}"),
@@ -863,7 +883,7 @@ async fn handle_frame(state: &AppState, from_user_id: &str, text: &str) -> Resul
                     &data,
                 )
                 .await;
-                // The caller keeps waiting (its 30s timer bounds the
+                // The caller keeps waiting (its 45s timer bounds the
                 // wait) — the callee's app wakes on the push and
                 // connects to pick the offer up. `signal_offline`
                 // (v0.4.2) is gone: it ended the call at once.
