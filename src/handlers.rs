@@ -103,7 +103,7 @@ pub async fn root() -> Json<serde_json::Value> {
         "phase": 1,
         "status": "ok",
         "description": "Axum relay only — it delivers encrypted envelopes, it never reads messages.",
-        "endpoints": ["/health", "/register", "/login", "/users/:username/exists",
+        "endpoints": ["/health", "/app/latest", "/register", "/login", "/users/:username/exists",
                       "/users/:username/public-key", "/users/:username/profile",
                       "/users/:username/avatar", "/users/me/display-name",
                       "/users/me/avatar", "/groups", "/groups/mine",
@@ -115,6 +115,111 @@ pub async fn root() -> Json<serde_json::Value> {
 
 pub async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION"), "phase": 1 }))
+}
+
+// ---------------------------------------------------------------------------
+// Latest app release (public)
+//
+// The web landing page needs the newest Android release (version +
+// APK list). Browsers asking api.github.com directly hit GitHub's
+// per-IP unauthenticated rate limit (60/hour) and the download card
+// errors out. So the server asks GitHub once, caches the answer for
+// an hour, and serves it to every visitor. Release info is public;
+// nothing private is involved. Repo overridable via GITHUB_RELEASE_REPO.
+// ---------------------------------------------------------------------------
+
+static RELEASE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>,
+> = std::sync::OnceLock::new();
+
+fn release_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>> {
+    RELEASE_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+async fn fetch_latest_release() -> Result<serde_json::Value, String> {
+    let repo = std::env::var("GITHUB_RELEASE_REPO")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "masudibnbelat/tabut".to_string());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let res = client
+        .get(format!("https://api.github.com/repos/{repo}/releases/latest"))
+        .header(header::USER_AGENT, "tabut-server")
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("github releases: {}", res.status()));
+    }
+    let data: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+    let tag = data
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let assets: Vec<serde_json::Value> = data
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter(|a| {
+                    a.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| n.ends_with(".apk"))
+                        .unwrap_or(false)
+                })
+                .map(|a| {
+                    json!({
+                        "name": a.get("name").cloned().unwrap_or_default(),
+                        "size": a.get("size").cloned().unwrap_or_default(),
+                        "browser_download_url": a.get("browser_download_url").cloned().unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if tag.is_empty() || assets.is_empty() {
+        return Err("github release has no APK assets".to_string());
+    }
+    Ok(json!({ "tag_name": tag, "assets": assets }))
+}
+
+pub async fn app_latest() -> (StatusCode, Json<serde_json::Value>) {
+    const TTL: Duration = Duration::from_secs(3600);
+    if let Ok(guard) = release_cache().lock() {
+        if let Some((at, value)) = guard.as_ref() {
+            if at.elapsed() < TTL {
+                return (StatusCode::OK, Json(value.clone()));
+            }
+        }
+    }
+    match fetch_latest_release().await {
+        Ok(value) => {
+            if let Ok(mut guard) = release_cache().lock() {
+                *guard = Some((std::time::Instant::now(), value.clone()));
+            }
+            (StatusCode::OK, Json(value))
+        }
+        Err(e) => {
+            // GitHub unreachable or rate-limited: a stale answer
+            // still points at a real release, which beats an
+            // error card on the landing page.
+            if let Ok(guard) = release_cache().lock() {
+                if let Some((_, value)) = guard.as_ref() {
+                    return (StatusCode::OK, Json(value.clone()));
+                }
+            }
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("release lookup failed: {e}") })),
+            )
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

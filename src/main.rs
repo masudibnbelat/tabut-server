@@ -209,6 +209,7 @@ async fn main() {
     let app = Router::new()
         .route("/", get(handlers::root))
         .route("/health", get(handlers::health))
+        .route("/app/latest", get(handlers::app_latest))
         .route("/register", post(handlers::register))
         .route("/login", post(handlers::login))
         .route("/users/:username/exists", get(handlers::user_exists))
