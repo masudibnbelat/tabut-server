@@ -272,6 +272,17 @@ pub fn delete_inactive_users(
             "DELETE FROM envelopes WHERE to_user_id = ?1 OR from_user_id = ?1",
             params![user_id],
         )?;
+        // Multi-device (v1.5.0): a deleted account's devices, their
+        // prekeys and their pending per-device envelopes go with it.
+        conn.execute(
+            "DELETE FROM pending_device_envelopes WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        conn.execute(
+            "DELETE FROM device_prekeys WHERE device_id IN (SELECT device_id FROM devices WHERE user_id = ?1)",
+            params![user_id],
+        )?;
+        conn.execute("DELETE FROM devices WHERE user_id = ?1", params![user_id])?;
         conn.execute("DELETE FROM media WHERE owner_user_id = ?1", params![user_id])?;
         conn.execute("DELETE FROM group_members WHERE user_id = ?1", params![user_id])?;
         conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
@@ -1139,6 +1150,12 @@ pub fn cleanup_stale(conn: &Connection) -> Result<(usize, Vec<String>), rusqlite
         "DELETE FROM envelopes WHERE created_at < ?1",
         params![now - ENVELOPE_TTL_SECS],
     )?;
+    // Multi-device (v1.5.0): per-device pending envelopes age out
+    // on the same 7-day rule as the legacy envelopes table.
+    let _ = conn.execute(
+        "DELETE FROM pending_device_envelopes WHERE created_at < ?1",
+        params![now - ENVELOPE_TTL_SECS],
+    );
     let stale: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT id FROM media WHERE created_at < ?1",
@@ -1152,4 +1169,409 @@ pub fn cleanup_stale(conn: &Connection) -> Result<(usize, Vec<String>), rusqlite
         conn.execute("DELETE FROM media WHERE id = ?1", params![id])?;
     }
     Ok((env_deleted, stale))
+}
+
+// ---------------------------------------------------------------------------
+// Multi-device (v1.5.0) — Signal-style per-device keys, additive only.
+// ---------------------------------------------------------------------------
+//
+// The legacy single-device path (users.public_key, identity_keys,
+// prekeys, envelopes) is untouched: a client that sends no device
+// information never reads or writes these tables. New tables:
+//
+//   devices: one row per linked device. `approved` starts 0: a
+//     device may register + upload prekeys, but it receives nothing
+//     and its public key is not listed to senders until the phone
+//     approves it (POST /devices/:id/approve, after scanning the
+//     link QR whose code IS the device_id).
+//   device_prekeys: per-device mirror of `prekeys` — signed prekey
+//     (kind 'signed', id 1) + one-time prekeys (kind 'onetime').
+//     Same semantics: a signed prekey replaces the device's whole
+//     set; an OPK-only batch only adds.
+//   pending_device_envelopes: per-device offline store. One row per
+//     (envelope, device): the same envelope id may be stored for
+//     several devices of one user, and acking on one device deletes
+//     only that device's row. `sync` marks a sender self-echo copy
+//     (the frame delivered to the device carries "sync": true).
+//
+// The server never decrypts anything here either — public keys and
+// opaque envelopes only, exactly like the legacy tables.
+
+/// DDL for the multi-device tables. Called once at startup in
+/// main.rs, right after ensure_prekeys_table — also safe to call on
+/// an existing database (IF NOT EXISTS).
+pub fn ensure_device_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS devices (
+             device_id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL,
+             name TEXT,
+             platform TEXT,
+             public_key TEXT NOT NULL,
+             approved INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL,
+             last_seen_at INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+         CREATE TABLE IF NOT EXISTS device_prekeys (
+             device_id TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             key_id INTEGER NOT NULL,
+             public_key TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             PRIMARY KEY (device_id, kind, key_id)
+         );
+         CREATE TABLE IF NOT EXISTS pending_device_envelopes (
+             envelope_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             device_id TEXT NOT NULL,
+             from_user_id TEXT NOT NULL,
+             envelope TEXT NOT NULL,
+             sync INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL,
+             PRIMARY KEY (envelope_id, device_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_device_env_device ON pending_device_envelopes(device_id);",
+    )
+}
+
+/// One linked device.
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub device_id: String,
+    pub user_id: String,
+    pub name: Option<String>,
+    pub platform: Option<String>,
+    pub public_key: String,
+    pub approved: bool,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+}
+
+fn row_to_device(row: &rusqlite::Row) -> rusqlite::Result<Device> {
+    Ok(Device {
+        device_id: row.get(0)?,
+        user_id: row.get(1)?,
+        name: row.get(2)?,
+        platform: row.get(3)?,
+        public_key: row.get(4)?,
+        approved: row.get::<_, i64>(5)? != 0,
+        created_at: row.get(6)?,
+        last_seen_at: row.get(7)?,
+    })
+}
+
+pub fn create_device(conn: &Connection, device: &Device) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO devices (device_id, user_id, name, platform, public_key, approved, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            device.device_id,
+            device.user_id,
+            device.name,
+            device.platform,
+            device.public_key,
+            if device.approved { 1 } else { 0 },
+            device.created_at,
+            device.last_seen_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn get_device(conn: &Connection, device_id: &str) -> Result<Option<Device>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT device_id, user_id, name, platform, public_key, approved, created_at, last_seen_at
+         FROM devices WHERE device_id = ?1",
+        params![device_id],
+        row_to_device,
+    )
+    .optional()
+}
+
+/// All of one user's devices, oldest first (registration order).
+pub fn list_devices(conn: &Connection, user_id: &str) -> Result<Vec<Device>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT device_id, user_id, name, platform, public_key, approved, created_at, last_seen_at
+         FROM devices WHERE user_id = ?1 ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![user_id], row_to_device)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Only the APPROVED devices of a user — the ones a sender may
+/// encrypt for. An unapproved device is invisible to senders.
+pub fn list_approved_devices(
+    conn: &Connection,
+    user_id: &str,
+) -> Result<Vec<Device>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT device_id, user_id, name, platform, public_key, approved, created_at, last_seen_at
+         FROM devices WHERE user_id = ?1 AND approved != 0 ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![user_id], row_to_device)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn count_devices(conn: &Connection, user_id: &str) -> Result<i64, rusqlite::Error> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM devices WHERE user_id = ?1",
+        params![user_id],
+        |row| row.get(0),
+    )
+}
+
+/// Approve a device (phone scanned the link QR). Returns false
+/// when the device does not exist.
+pub fn approve_device(conn: &Connection, device_id: &str) -> Result<bool, rusqlite::Error> {
+    let n = conn.execute(
+        "UPDATE devices SET approved = 1 WHERE device_id = ?1",
+        params![device_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// Delete a device and everything that belongs to it (its prekeys
+/// and its pending per-device envelopes). Returns false when the
+/// device does not exist.
+pub fn delete_device(conn: &Connection, device_id: &str) -> Result<bool, rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM device_prekeys WHERE device_id = ?1",
+        params![device_id],
+    )?;
+    conn.execute(
+        "DELETE FROM pending_device_envelopes WHERE device_id = ?1",
+        params![device_id],
+    )?;
+    let n = conn.execute(
+        "DELETE FROM devices WHERE device_id = ?1",
+        params![device_id],
+    )?;
+    Ok(n > 0)
+}
+
+/// Record that a device was seen (connect / frame / disconnect).
+/// Throttled by the caller (at most ~once a minute per device).
+pub fn touch_device_seen(
+    conn: &Connection,
+    device_id: &str,
+    now: i64,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE devices SET last_seen_at = ?1 WHERE device_id = ?2",
+        params![now, device_id],
+    )?;
+    Ok(())
+}
+
+/// Same, but self-throttling: writes only when the stored value
+/// is older than `min_interval_secs` (or unset). Called from the
+/// per-frame heartbeat path, where a plain UPDATE on every frame
+/// would take the DB lock far more often than the timestamp is
+/// worth. One conditional UPDATE per call at most.
+pub fn touch_device_seen_throttled(
+    conn: &Connection,
+    device_id: &str,
+    now: i64,
+    min_interval_secs: i64,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "UPDATE devices SET last_seen_at = ?1
+         WHERE device_id = ?2
+           AND (last_seen_at IS NULL OR last_seen_at <= ?3)",
+        params![now, device_id, now - min_interval_secs],
+    )?;
+    Ok(())
+}
+
+// ---- Per-device prekeys (mirror of the legacy prekey fns) ---------------
+
+/// Delete a device's whole prekey set (signed + one-time). Used
+/// when a new signed prekey is uploaded for the device.
+pub fn delete_device_prekeys(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM device_prekeys WHERE device_id = ?1",
+        params![device_id],
+    )?;
+    Ok(())
+}
+
+pub fn upsert_device_prekey(
+    conn: &Connection,
+    device_id: &str,
+    kind: &str,
+    key_id: i64,
+    public_key: &str,
+    created_at: i64,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO device_prekeys (device_id, kind, key_id, public_key, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(device_id, kind, key_id) DO UPDATE SET
+             public_key = excluded.public_key,
+             created_at = excluded.created_at",
+        params![device_id, kind, key_id, public_key, created_at],
+    )?;
+    Ok(())
+}
+
+pub fn get_device_signed_prekey(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<Option<(i64, String)>, rusqlite::Error> {
+    conn.query_row(
+        "SELECT key_id, public_key FROM device_prekeys
+         WHERE device_id = ?1 AND kind = 'signed' LIMIT 1",
+        params![device_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+pub fn count_device_onetime_prekeys(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<i64, rusqlite::Error> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM device_prekeys WHERE device_id = ?1 AND kind = 'onetime'",
+        params![device_id],
+        |row| row.get(0),
+    )
+}
+
+/// Take (and delete) the OLDEST one-time prekey — the fetch
+/// consumes it, so two senders never get the same one. The caller
+/// holds the DB lock, so the select + delete are atomic.
+pub fn take_device_onetime_prekey(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<Option<(i64, String)>, rusqlite::Error> {
+    let found: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT key_id, public_key FROM device_prekeys
+             WHERE device_id = ?1 AND kind = 'onetime'
+             ORDER BY key_id ASC LIMIT 1",
+            params![device_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, _)) = &found {
+        conn.execute(
+            "DELETE FROM device_prekeys
+             WHERE device_id = ?1 AND kind = 'onetime' AND key_id = ?2",
+            params![device_id, id],
+        )?;
+    }
+    Ok(found)
+}
+
+// ---- Per-device pending envelopes ----------------------------------------
+
+pub fn store_device_envelope(
+    conn: &Connection,
+    id: &str,
+    user_id: &str,
+    device_id: &str,
+    from_user_id: &str,
+    envelope: &str,
+    sync: bool,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "INSERT OR IGNORE INTO pending_device_envelopes
+         (envelope_id, user_id, device_id, from_user_id, envelope, sync, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            user_id,
+            device_id,
+            from_user_id,
+            envelope,
+            if sync { 1 } else { 0 },
+            chrono::Utc::now().timestamp()
+        ],
+    )?;
+    Ok(())
+}
+
+/// A stored per-device envelope: (envelope_id, from_user_id,
+/// envelope, sync).
+pub fn take_device_pending_envelopes(
+    conn: &Connection,
+    device_id: &str,
+) -> Result<Vec<(String, String, String, bool)>, rusqlite::Error> {
+    // Fetch ONLY — nothing is deleted here. The caller MUST delete
+    // exactly the envelopes it actually sent (see
+    // delete_device_envelopes); same rule as the legacy table.
+    let mut stmt = conn.prepare(
+        "SELECT envelope_id, from_user_id, envelope, sync FROM pending_device_envelopes
+         WHERE device_id = ?1 ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![device_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Delete exactly the given envelope ids FOR THIS DEVICE — call
+/// only for envelopes whose frame was actually accepted by the
+/// device's socket. Other devices' copies of the same envelope id
+/// are untouched (that is the whole point of the per-device store).
+pub fn delete_device_envelopes(
+    conn: &Connection,
+    device_id: &str,
+    ids: &[String],
+) -> Result<(), rusqlite::Error> {
+    for id in ids {
+        conn.execute(
+            "DELETE FROM pending_device_envelopes WHERE envelope_id = ?1 AND device_id = ?2",
+            params![id, device_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Delete one device's copy of one envelope (ack path).
+pub fn delete_device_envelope(
+    conn: &Connection,
+    envelope_id: &str,
+    device_id: &str,
+) -> Result<(), rusqlite::Error> {
+    conn.execute(
+        "DELETE FROM pending_device_envelopes WHERE envelope_id = ?1 AND device_id = ?2",
+        params![envelope_id, device_id],
+    )?;
+    Ok(())
+}
+
+/// True when a stored copy of an envelope exists for a device.
+/// Diagnostic/test helper (the ack path deletes unconditionally,
+/// so production never needs the check).
+#[allow(dead_code)]
+pub fn device_envelope_exists(
+    conn: &Connection,
+    envelope_id: &str,
+    device_id: &str,
+) -> bool {
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pending_device_envelopes WHERE envelope_id = ?1 AND device_id = ?2",
+            params![envelope_id, device_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    n > 0
 }

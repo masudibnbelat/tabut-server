@@ -339,9 +339,11 @@ pub async fn notify_share_ended(
         viewers.remove(room_id).unwrap_or_default()
     };
     if !viewer_ids.is_empty() {
+        // Multi-device (v1.5.0): share viewers are phone apps on
+        // the legacy slot — keyed by (user_id, "") now.
         let peers = state.peers.lock().await;
         for viewer_id in &viewer_ids {
-            if let Some((tx, _)) = peers.get(viewer_id) {
+            if let Some((tx, _)) = peers.get(&(viewer_id.clone(), crate::state::LEGACY_DEVICE_ID.to_string())) {
                 let _ = tx.send(frame.clone());
             }
         }

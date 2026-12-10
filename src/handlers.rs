@@ -993,18 +993,14 @@ pub async fn send_group_message(
             "id": envelope_id,
         })
         .to_string();
-        let online = {
-            let peers = state.peers.lock().await;
-            match peers.get(member_id) {
-                Some((tx, _)) => tx.send(frame).is_ok(),
-                None => false,
-            }
-        };
-        if !online {
-            // Offline: stored, delivered (then deleted) on next connect.
-            let db = state.db.lock().await;
-            db::store_envelope(&db, &envelope_id, member_id, &user_id, &envelope)?;
-        }
+        // Multi-device (v1.5.0): live to every slot of the member,
+        // stored per slot that is not live (legacy table for the
+        // legacy slot, per-device table per device). A member with
+        // no devices behaves exactly like 1.4.0.
+        crate::ws::deliver_group_envelope(
+            &state, member_id, &user_id, &envelope_id, &envelope, frame,
+        )
+        .await;
         sent_to += 1;
     }
     {
@@ -1109,18 +1105,13 @@ async fn fan_out_group_meta(
             "id": envelope_id,
         })
         .to_string();
-        let online = {
-            let peers = state.peers.lock().await;
-            match peers.get(member_id) {
-                Some((tx, _)) => tx.send(frame).is_ok(),
-                None => false,
-            }
-        };
-        if !online {
-            // Offline: stored, delivered (then deleted) on next connect.
-            let db = state.db.lock().await;
-            let _ = db::store_envelope(&db, &envelope_id, member_id, actor_id, &envelope);
-        }
+        // Multi-device (v1.5.0): live to every slot of the member,
+        // stored per slot that is not live. A member with no
+        // devices behaves exactly like 1.4.0.
+        crate::ws::deliver_group_envelope(
+            &state, member_id, actor_id, &envelope_id, &envelope, frame,
+        )
+        .await;
     }
 }
 
@@ -1162,18 +1153,13 @@ async fn fan_out_group_event(
             "id": envelope_id,
         })
         .to_string();
-        let online = {
-            let peers = state.peers.lock().await;
-            match peers.get(member_id) {
-                Some((tx, _)) => tx.send(frame).is_ok(),
-                None => false,
-            }
-        };
-        if !online {
-            // Offline: stored, delivered (then deleted) on next connect.
-            let db = state.db.lock().await;
-            let _ = db::store_envelope(&db, &envelope_id, member_id, actor_id, &envelope);
-        }
+        // Multi-device (v1.5.0): live to every slot of the member,
+        // stored per slot that is not live. A member with no
+        // devices behaves exactly like 1.4.0.
+        crate::ws::deliver_group_envelope(
+            &state, member_id, actor_id, &envelope_id, &envelope, frame,
+        )
+        .await;
     }
 }
 

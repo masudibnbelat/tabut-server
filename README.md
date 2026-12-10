@@ -125,6 +125,14 @@ Auth: `Authorization: Bearer <token>` header, or `?token=<token>` for
 | `POST /recovery/cancel` | Bearer | Cancel a pending/confirmed recovery (the old device's escape hatch). |
 | `POST /calls/token` | Bearer | Mint a short-lived LiveKit access token for a 1-1 audio/video call room (see "Calls" below). |
 | `GET /ws?token=...` | token | WebSocket relay (see below). |
+| `GET /ws?token=...&device_id=<id>` | token | WebSocket relay for a linked device (multi-device, v1.5.0 — see below). |
+| `POST /devices/register` | Bearer | Register a device (starts unapproved): `{device_id?, name?, platform?, public_key}` → `{device_id, name, platform, approved:false, created_at}`. |
+| `GET /devices` | Bearer | Your devices (approved + unapproved). |
+| `DELETE /devices/:device_id` | Bearer | Unlink your device (+ its prekeys + pending envelopes). |
+| `POST /devices/:device_id/approve` | Bearer | Approve your device (the phone after scanning the link QR). |
+| `POST /devices/:device_id/prekeys` | Bearer | Upload a device's prekeys (mirrors `POST /prekeys`). |
+| `GET /devices/:device_id/prekeys` | Bearer | Fetch a device's bundle, consuming one one-time prekey (mirrors `GET /prekeys/:username`). |
+| `GET /users/:username/devices` | — | A user's approved devices (what a sender encrypts for). |
 | `POST /share/create` | Bearer | Create a screen/camera share session: `{viewer_username, kind}` → `{room_id, password, kind, expires_at}`. Empty/`"*"` viewer = open link. |
 | `POST /share/join` | Bearer | Prove a share password: `{room_id, password}` → `{room_id, kind, host_username, expires_at}`. |
 | `POST /share/revoke` | Bearer | Host only: kill a share session and close its relay room at once. |
@@ -147,8 +155,36 @@ Auth: `Authorization: Bearer <token>` header, or `?token=<token>` for
 | `POST /register` | 5 / hour |
 | `POST /login` | 10 / 10 min (per IP + username) |
 | `GET /users/:username/exists`, `/public-key`, `/profile` | 30 / min |
+| `POST /devices/register` | 10 / hour |
+| `POST /devices/:device_id/approve`, `GET /devices/:device_id/prekeys`, `GET /users/:username/devices` | 30 / min |
 | `POST /recovery/start`, `/recovery/confirm` | 5 / hour |
 | Over the limit → `429 {"error":"too many ... attempts — try again later"}` | |
+
+## Multi-device (1.5.0) — Signal-style per-device keys
+
+A second device (the web client) gets its own X25519 identity +
+prekeys and only becomes usable once the phone approves it. A
+sender encrypts once per device; the server stays a postman that
+never decrypts anything. Full protocol spec: **`MULTIDEVICE.md`**
+(linking flow, per-device X3DH/ratchet, wire frames, tables).
+Deploy/rollback notes: **`MIGRATION.md`** (deploy like any 1.4.0
+release; rollback is redeploying the 1.4.0 binary — no data loss).
+
+- `POST /devices/register` → web shows QR
+  `tabut://link-device/<device_id>?name=...` → phone scans and
+  calls `POST /devices/:device_id/approve` → web uploads prekeys
+  and connects `/ws?token=...&device_id=<id>`.
+- `GET /users/:username/devices` lists a user's approved devices
+  for a sender to encrypt for; `GET /devices/:device_id/prekeys`
+  fetches one device's bundle (consuming one OPK).
+- `"send"` takes optional `"to_device"` (deliver only to that
+  device, else the legacy phone slot) and `"sync": true` (a copy
+  to your own other device, filed as sent-by-me).
+- Receipts fan out to all of the sender's live sockets; group
+  messages fan out to every slot of every member. Calls stay
+  phone-only; devices get no FCM push.
+- Clients that send no device information get exactly 1.4.0
+  behaviour — old app versions keep working unchanged.
 
 ### Username + password rules
 

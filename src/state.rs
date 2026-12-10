@@ -5,6 +5,15 @@ use crate::{fcm::FcmClient, ratelimit::RateLimiter, relay::RelayRoom};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, Mutex};
 
+/// Multi-device (v1.5.0): a live socket is keyed by (user_id,
+/// device_id). `LEGACY_DEVICE_ID` ("") is the slot a client gets
+/// when it connects WITHOUT `?device_id=` — the exact 1.4.0
+/// behaviour: one socket per user, replaced on reconnect. A device
+/// connect replaces ONLY that device's socket, never the legacy
+/// slot or another device's.
+pub type PeerKey = (String, String);
+pub const LEGACY_DEVICE_ID: &str = "";
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
@@ -83,24 +92,28 @@ pub struct AppState {
     pub db: Arc<Mutex<rusqlite::Connection>>,
     pub config: Arc<Config>,
     pub limiter: Arc<RateLimiter>,
-    /// Online users: user_id -> (channel that feeds their
-    /// WebSocket, connection id). The connection id is what makes
-    /// unregister safe: an OLD socket closing must not remove the
-    /// entry of a NEW socket for the same user (v1.1.26 — that race
-    /// made the peer look offline, so calls/messages were not
-    /// delivered live). Unregister only removes the entry when
-    /// its connection id still matches this socket.
-    pub peers: Arc<Mutex<HashMap<String, (mpsc::UnboundedSender<String>, String)>>>,
-    /// Last-seen heartbeat per user (v0.6.0 presence): user_id ->
-    /// Instant of the last frame received on their socket (any frame,
-    /// pings included). A peer with no frame for ~60s is treated as
-    /// offline for delivery even though its channel may still sit in
-    /// `peers` — mobile NATs silently drop idle sockets, and the
-    /// channel accepts frames into the void. Set on connect, updated
-    /// on every received frame, cleared on unregister (only when this
+    /// Online users (v1.5.0: keyed by (user_id, device_id) — see
+    /// `PeerKey`): (user_id, device_id) -> (channel that feeds
+    /// their WebSocket, connection id). The connection id is what
+    /// makes unregister safe: an OLD socket closing must not remove
+    /// the entry of a NEW socket for the same user+device (v1.1.26
+    /// — that race made the peer look offline, so calls/messages
+    /// were not delivered live). Unregister only removes the entry
+    /// when its connection id still matches this socket. The
+    /// legacy slot (device_id "") behaves exactly like 1.4.0: one
+    /// socket per user, replaced on reconnect.
+    pub peers: Arc<Mutex<HashMap<PeerKey, (mpsc::UnboundedSender<String>, String)>>>,
+    /// Last-seen heartbeat per socket (v0.6.0 presence, v1.5.0
+    /// per-device): (user_id, device_id) -> Instant of the last
+    /// frame received on that socket (any frame, pings included).
+    /// A socket with no frame for ~60s is treated as offline for
+    /// delivery even though its channel may still sit in `peers`
+    /// — mobile NATs silently drop idle sockets, and the channel
+    /// accepts frames into the void. Set on connect, updated on
+    /// every received frame, cleared on unregister (only when this
     /// socket still owned the peers entry) and when a delivery-time
-    /// check finds the peer stale.
-    pub last_ping: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// check finds the socket stale.
+    pub last_ping: Arc<Mutex<HashMap<PeerKey, std::time::Instant>>>,
     pub media_dir: PathBuf,
     /// FCM HTTP v1 client (v0.3.0): one reqwest client + an in-memory
     /// OAuth2 access-token cache. Never holds the DB lock — see

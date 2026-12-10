@@ -17,6 +17,7 @@ mod backup;
 mod calls;
 mod db;
 mod delivery;
+mod devices;
 mod errors;
 mod fcm;
 mod handlers;
@@ -71,6 +72,11 @@ async fn main() {
     stories::ensure_story_tables(&conn).expect("failed to create story tables");
     keys::ensure_identity_keys_table(&conn).expect("failed to create identity_keys table");
     prekeys::ensure_prekeys_table(&conn).expect("failed to create prekeys table");
+    // Multi-device (v1.5.0): device registry + per-device prekeys
+    // + per-device offline store. CREATE IF NOT EXISTS only — a
+    // fresh 1.4.0 database gains the tables on first boot, and an
+    // old 1.4.0 binary simply ignores them on rollback.
+    db::ensure_device_tables(&conn).expect("failed to create device tables");
     share::init_share_tables(&conn).expect("failed to init share tables");
     recovery::init_recovery_secret_column(&conn).expect("failed to add recovery secret column");
     std::fs::create_dir_all(&config.media_dir).expect("failed to create media directory");
@@ -277,6 +283,17 @@ async fn main() {
         .route("/prekeys", post(prekeys::upload_prekeys))
         .route("/prekeys/me", get(prekeys::my_prekeys))
         .route("/prekeys/:username", get(prekeys::fetch_bundle))
+        // Multi-device (v1.5.0, additive): the device registry.
+        // A second device gets its own X25519 identity + prekeys
+        // and only becomes usable once the phone approves it (see
+        // MULTIDEVICE.md). The legacy /prekeys/* and /keys/*
+        // endpoints above are untouched.
+        .route("/devices/register", post(devices::register_device))
+        .route("/devices", get(devices::list_devices))
+        .route("/devices/:device_id", axum::routing::delete(devices::delete_device))
+        .route("/devices/:device_id/approve", post(devices::approve_device))
+        .route("/devices/:device_id/prekeys", post(devices::upload_device_prekeys).get(devices::fetch_device_bundle))
+        .route("/users/:username/devices", get(devices::list_user_devices))
         .route("/stories/:id/thumb", get(stories::get_story_thumb))
         .route("/stories/:id", axum::routing::delete(stories::delete_story))
         .route("/share/create", post(share::create_share))

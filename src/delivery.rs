@@ -143,6 +143,33 @@ pub fn store_envelope_dedup(
     Ok(true)
 }
 
+/// Store a per-device offline envelope, deduped — the mirror of
+/// [`store_envelope_dedup`] for the multi-device path (v1.5.0).
+/// The dedup table is SHARED with the legacy path: one
+/// `client_msg_id` is one message, whichever slot it targets, so
+/// a retried device send is answered `sent` and never re-forwarded
+/// or re-stored. A sync copy is a different message with its own
+/// client_msg_id (the client sends it as a separate "send" with a
+/// distinct `id`), so it never collides with the primary send.
+/// `sync` is stored alongside so the frame re-carries "sync":
+/// true when the device connects.
+pub fn store_device_envelope_dedup(
+    conn: &Connection,
+    id: &str,
+    to_user_id: &str,
+    device_id: &str,
+    from_user_id: &str,
+    envelope: &str,
+    sync: bool,
+) -> Result<bool, rusqlite::Error> {
+    if already_seen(conn, id) {
+        return Ok(false);
+    }
+    record_sent(conn, id, to_user_id, from_user_id)?;
+    db::store_device_envelope(conn, id, to_user_id, device_id, from_user_id, envelope, sync)?;
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // Receipts (delivered / read)
 // ---------------------------------------------------------------------------
@@ -423,12 +450,12 @@ pub async fn receipt_handler(
         "by": reader_username,
     })
     .to_string();
-    let live = {
-        let peers = state.peers.lock().await;
-        match peers.get(&to_user_id) {
-            Some((tx, _)) => tx.send(frame).is_ok(),
-            None => false,
-        }
-    };
-    Ok(Json(json!({ "ok": true, "live": live })))
+    // Multi-device (v1.5.0): forward to ALL live sockets of the
+    // original sender (legacy + devices) so phone and web both
+    // update their ticks. For a legacy-only sender this is the
+    // same single socket as 1.4.0. `live` counts accepting
+    // sockets (0 when the sender is offline — the receipt is
+    // still recorded and delivered on their next connect).
+    let live = crate::ws::send_to_all_live_slots(&state, &to_user_id, frame).await;
+    Ok(Json(json!({ "ok": true, "live": live > 0 })))
 }
