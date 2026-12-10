@@ -232,10 +232,21 @@ impl FcmClient {
         // give it a 45s TTL so FCM drops it instead of
         // ringing a phone for a call that already ended.
         let is_call = data.iter().any(|(k, v)| k == "type" && v == "call");
+        // Data-only push (v1.5.1): no `notification` object.
+        // With one, Android displays the generic title/body
+        // itself whenever the app is backgrounded — the app
+        // never sees the push, so it cannot replace it with
+        // the decrypted sender + text, cannot clear it when
+        // the chat is read, and pushes for control envelopes
+        // (reactions, edits, timer changes) show as phantom
+        // "New message" alerts with no message behind them.
+        // Data-only HIGH priority wakes the app instead; it
+        // syncs the stored envelopes and posts a readable,
+        // cancellable notification only for real messages.
+        let _ = (title, body);
         let payload = serde_json::json!({
             "message": {
                 "token": device_token,
-                "notification": { "title": title, "body": body },
                 "data": data_map,
                 "android": if is_call {
                     serde_json::json!({ "priority": "HIGH", "ttl": "45s" })

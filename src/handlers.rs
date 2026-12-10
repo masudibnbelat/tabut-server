@@ -888,6 +888,11 @@ pub struct GroupMessageReq {
     // every member's envelope, like the text itself. Without
     // these a group sticker arrived as plain text ("sticker:...")
     // and a group photo never arrived at all.
+    // Client logical message id (v1.5.2): carried into the
+    // envelope as mid so the sender's other devices file the
+    // echo under the same id the sending device used locally.
+    #[serde(default)]
+    pub mid: Option<String>,
     #[serde(default)]
     pub media_kind: Option<String>,
     #[serde(default)]
@@ -981,6 +986,12 @@ pub async fn send_group_message(
             envelope_json["waveform"] = json!(clean);
         }
     }
+    if let Some(mid) = &req.mid {
+        let clean: String = mid.chars().take(128).collect();
+        if !clean.is_empty() {
+            envelope_json["mid"] = json!(clean);
+        }
+    }
     let envelope = STANDARD.encode(envelope_json.to_string().as_bytes());
     let mut sent_to = 0usize;
     for member_id in &others {
@@ -1002,6 +1013,24 @@ pub async fn send_group_message(
         )
         .await;
         sent_to += 1;
+    }
+    // Multi-device (v1.5.2): the sender's own slots get the
+    // envelope too, so a group message sent from the web shows
+    // on the sender's phone (and vice versa). Clients dedup
+    // the echo by mid against their local copy.
+    {
+        let envelope_id = uuid::Uuid::new_v4().to_string();
+        let frame = json!({
+            "type": "message",
+            "from": user_id,
+            "envelope": envelope,
+            "id": envelope_id,
+        })
+        .to_string();
+        crate::ws::deliver_group_envelope(
+            &state, &user_id, &user_id, &envelope_id, &envelope, frame,
+        )
+        .await;
     }
     {
         let db = state.db.lock().await;
