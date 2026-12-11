@@ -97,8 +97,8 @@ fn valid_public_key(key: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn client_ip(addr: SocketAddr) -> String {
-    addr.ip().to_string()
+fn client_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
+    crate::ratelimit::real_client_ip(headers, addr)
 }
 
 fn rate_limited(
@@ -157,7 +157,7 @@ pub async fn register_device(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:devices:register", client_ip(addr)),
+        &format!("{}:devices:register", client_ip(&headers, addr)),
         10,
         Duration::from_secs(3600),
         "device registrations",
@@ -316,7 +316,7 @@ pub async fn approve_device(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:devices:approve", client_ip(addr)),
+        &format!("{}:devices:approve", client_ip(&headers, addr)),
         30,
         Duration::from_secs(60),
         "device approvals",
@@ -339,7 +339,7 @@ pub async fn approve_device(
 // in (WhatsApp-style). Flow:
 //   1. Web generates device_id + identity, POST /link/start
 //      (no auth) -> server stores a pending link and returns a
-//      one-time `code` (192-bit, 3-minute life).
+//      one-time `code` (192-bit, 10-minute life).
 //   2. Web renders `tabut://link-device/<device_id>?name=...&code=<code>`
 //      and polls GET /link/status?code=... .
 //   3. Phone scans, confirms, POST /link/approve {code, device_id}
@@ -353,7 +353,7 @@ pub async fn approve_device(
 // and still works as the fallback.
 
 /// How long a QR link code stays scannable.
-pub const LINK_TTL_SECS: i64 = 180;
+pub const LINK_TTL_SECS: i64 = 600;
 
 #[derive(Deserialize)]
 pub struct LinkStartReq {
@@ -370,12 +370,13 @@ pub struct LinkStartReq {
 pub async fn link_start(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<LinkStartReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:link:start", client_ip(addr)),
-        20,
+        &format!("{}:link:start", client_ip(&headers, addr)),
+        120,
         Duration::from_secs(3600),
         "link attempts",
     )?;
@@ -439,12 +440,13 @@ pub async fn link_start(
 pub async fn link_status(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:link:status", client_ip(addr)),
-        120,
+        &format!("{}:link:status", client_ip(&headers, addr)),
+        600,
         Duration::from_secs(60),
         "link status checks",
     )?;
@@ -500,7 +502,7 @@ pub async fn link_approve(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:link:approve", client_ip(addr)),
+        &format!("{}:link:approve", client_ip(&headers, addr)),
         30,
         Duration::from_secs(60),
         "device approvals",
@@ -656,7 +658,7 @@ pub async fn fetch_device_bundle(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:devices:prekeys", client_ip(addr)),
+        &format!("{}:devices:prekeys", client_ip(&headers, addr)),
         30,
         Duration::from_secs(60),
         "device prekey lookups",
@@ -690,11 +692,12 @@ pub async fn fetch_device_bundle(
 pub async fn list_user_devices(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:devices:user", client_ip(addr)),
+        &format!("{}:devices:user", client_ip(&headers, addr)),
         30,
         Duration::from_secs(60),
         "device lookups",

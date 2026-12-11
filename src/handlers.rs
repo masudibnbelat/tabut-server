@@ -57,8 +57,8 @@ use std::{collections::HashMap, net::SocketAddr, time::Duration};
 // Small helpers
 // ---------------------------------------------------------------------------
 
-fn client_ip(addr: SocketAddr) -> String {
-    addr.ip().to_string()
+fn client_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
+    crate::ratelimit::real_client_ip(headers, addr)
 }
 
 /// Authenticate from `Authorization: Bearer <token>` or `?token=`.
@@ -353,11 +353,12 @@ pub struct RegisterRes {
 pub async fn register(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<RegisterReq>,
 ) -> Result<(StatusCode, Json<RegisterRes>), ApiError> {
     rate_limited(
         &state,
-        &format!("{}:register", client_ip(addr)),
+        &format!("{}:register", client_ip(&headers, addr)),
         5,
         Duration::from_secs(3600),
         "registration",
@@ -432,11 +433,12 @@ pub struct LoginRes {
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Result<Json<LoginRes>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:login:{}", client_ip(addr), req.username),
+        &format!("{}:login:{}", client_ip(&headers, addr), req.username),
         10,
         Duration::from_secs(600),
         "login",
@@ -479,11 +481,12 @@ pub async fn login(
 pub async fn user_exists(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:exists", client_ip(addr)),
+        &format!("{}:exists", client_ip(&headers, addr)),
         30,
         Duration::from_secs(60),
         "username lookups",
@@ -496,11 +499,12 @@ pub async fn user_exists(
 pub async fn public_key(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:pubkey", client_ip(addr)),
+        &format!("{}:pubkey", client_ip(&headers, addr)),
         30,
         Duration::from_secs(60),
         "username lookups",
@@ -523,11 +527,12 @@ pub async fn public_key(
 pub async fn get_profile(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:profile", client_ip(addr)),
+        &format!("{}:profile", client_ip(&headers, addr)),
         30,
         Duration::from_secs(60),
         "profile lookups",
@@ -554,11 +559,12 @@ pub async fn get_profile(
 pub async fn get_presence(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:presence", client_ip(addr)),
+        &format!("{}:presence", client_ip(&headers, addr)),
         30,
         Duration::from_secs(60),
         "presence lookups",
@@ -868,11 +874,12 @@ pub struct RecoveryStartReq {
 pub async fn recovery_start(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<RecoveryStartReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:recovery-start", client_ip(addr)),
+        &format!("{}:recovery-start", client_ip(&headers, addr)),
         5,
         Duration::from_secs(3600),
         "recovery",
@@ -933,11 +940,12 @@ pub struct RecoveryVerifyWordsReq {
 pub async fn recovery_verify_words(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<RecoveryVerifyWordsReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     rate_limited(
         &state,
-        &format!("{}:recovery-verify", client_ip(addr)),
+        &format!("{}:recovery-verify", client_ip(&headers, addr)),
         5,
         Duration::from_secs(3600),
         "recovery",
