@@ -266,7 +266,7 @@ pub fn delete_expired_stories(
 /// no-op once none are left) AFTER `maybe_restore`, so public
 /// stories restored from an older backup are purged too. The
 /// next backup (`backup_now`, hourly + shortly after boot)
-/// replaces `stories.enc` / `buraq.db.enc` whole — never
+/// replaces `stories.enc` / `tabut.db.enc` whole — never
 /// appended — so the deleted stories leave the backup as well.
 pub fn delete_public_stories(
     conn: &Connection,

@@ -1,6 +1,6 @@
 //! LiveKit call-token minting (v1.3.1).
 //!
-//! Buraq's WebSocket `signal` frames (see ws.rs) already carry the
+//! Tabut's WebSocket `signal` frames (see ws.rs) already carry the
 //! `livekit-invite` / `livekit-accept` / `livekit-decline` /
 //! `livekit-ended` / `livekit-busy` ring setup between the two
 //! phones — this module only mints the short-lived LiveKit access

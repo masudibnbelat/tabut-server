@@ -9,7 +9,7 @@ Rust + Axum · SQLite · WebSocket relay · multi-device E2EE · screen/camera s
 ![Rust](https://img.shields.io/badge/Rust-Axum-orange?logo=rust)
 ![SQLite](https://img.shields.io/badge/SQLite-embedded-blue?logo=sqlite)
 ![E2EE](https://img.shields.io/badge/E2EE-server--blind-green)
-![Version](https://img.shields.io/badge/version-1.5.7-blue)
+![Version](https://img.shields.io/badge/version-1.5.8-blue)
 
 </div>
 
@@ -22,13 +22,13 @@ the server routes sealed envelopes between devices, parks them while a
 recipient is offline, and deletes them on delivery. It never holds a
 private key and never sees plaintext.
 
-| Stored on the server                                                                                  | Never stored                          |
-| ----------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| Username, Argon2id password hash                                                                      | Plaintext messages                    |
-| Public key bundles (per user + per device)                                                            | Private keys                          |
-| Argon2id hash of the 12-word recovery phrase                                                          | Passwords (hashes only)               |
-| Sealed E2EE envelopes, **only while the recipient is offline** — deleted on delivery/ack (max 7 days) | Message content of any kind           |
-| Encrypted media blobs — deleted after download (max 7 days)                                           | Anything decrypted, opened, or logged |
+| Stored on the server | Never stored |
+|---|---|
+| Username, Argon2id password hash | Plaintext messages |
+| Public key bundles (per user + per device) | Private keys |
+| Argon2id hash of the 12-word recovery phrase | Passwords (hashes only) |
+| Sealed E2EE envelopes, **only while the recipient is offline** — deleted on delivery/ack (max 7 days) | Message content of any kind |
+| Encrypted media blobs — deleted after download (max 7 days) | Anything decrypted, opened, or logged |
 
 **Zero-cost rule:** no paid service anywhere. Production runs on
 Render's free tier; call media uses LiveKit Cloud's free plan
@@ -44,29 +44,29 @@ cp .env.example .env        # set a real TOKEN_SECRET: openssl rand -hex 32
 # 3. Run (creates data/tabut.db on first start)
 cargo run
 curl http://localhost:3000/health
-# {"status":"ok","version":"1.5.7","phase":1}
+# {"status":"ok","version":"1.5.8","phase":1}
 ```
 
 Release build: `cargo build --release`.
 
 ## Environment variables
 
-| Variable                   | Default                | Notes                                                                                               |
-| -------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------- |
-| `PORT`                     | `3000`                 | Listens on `0.0.0.0:$PORT`.                                                                         |
-| `DATABASE_PATH`            | `data/tabut.db`        | SQLite file — the whole server state.                                                               |
-| `MEDIA_DIR`                | `data/media`           | Encrypted blobs, chunk staging, avatars.                                                            |
-| `TOKEN_SECRET`             | _(random per restart)_ | **Required in production.** `openssl rand -hex 32`. Unset = tokens die on every restart, by design. |
-| `RUST_LOG`                 | `info`                 | Log filter (tracing EnvFilter syntax).                                                              |
-| `GITHUB_BACKUP_TOKEN`      | _(none)_               | Fine-grained PAT, Contents read+write on one private repo. DB backup disabled without it.           |
-| `GITHUB_BACKUP_REPO`       | _(none)_               | `owner/repo` of the private backup repo.                                                            |
-| `BACKUP_KEY`               | _(none)_               | 64 hex chars (`openssl rand -hex 32`). Never change it afterwards.                                  |
-| `LIVEKIT_API_KEY`          | _(none)_               | LiveKit API key. `/calls/token` returns 503 until all three `LIVEKIT_*` vars are set.               |
-| `LIVEKIT_API_SECRET`       | _(none)_               | Matching LiveKit secret. Server-side only.                                                          |
-| `LIVEKIT_URL`              | _(none)_               | LiveKit WebSocket URL, e.g. `wss://your-project.livekit.cloud`.                                     |
-| `FCM_PROJECT_ID`           | _(none)_               | Firebase project id for push. Push disabled until both `FCM_*` vars are set.                        |
-| `FCM_SERVICE_ACCOUNT_JSON` | _(none)_               | Firebase service-account JSON (whole file contents). Server-side secret.                            |
-| `GITHUB_RELEASE_REPO`      | `masudibnbelat/tabut`  | Repo whose latest release `GET /app/latest` reports.                                                |
+| Variable | Default | Notes |
+|---|---|---|
+| `PORT` | `3000` | Listens on `0.0.0.0:$PORT`. |
+| `DATABASE_PATH` | `data/tabut.db` | SQLite file — the whole server state. |
+| `MEDIA_DIR` | `data/media` | Encrypted blobs, chunk staging, avatars. |
+| `TOKEN_SECRET` | *(random per restart)* | **Required in production.** `openssl rand -hex 32`. Unset = tokens die on every restart, by design. |
+| `RUST_LOG` | `info` | Log filter (tracing EnvFilter syntax). |
+| `GITHUB_BACKUP_TOKEN` | *(none)* | Fine-grained PAT, Contents read+write on one private repo. DB backup disabled without it. |
+| `GITHUB_BACKUP_REPO` | *(none)* | `owner/repo` of the private backup repo. |
+| `BACKUP_KEY` | *(none)* | 64 hex chars (`openssl rand -hex 32`). Never change it afterwards. |
+| `LIVEKIT_API_KEY` | *(none)* | LiveKit API key. `/calls/token` returns 503 until all three `LIVEKIT_*` vars are set. |
+| `LIVEKIT_API_SECRET` | *(none)* | Matching LiveKit secret. Server-side only. |
+| `LIVEKIT_URL` | *(none)* | LiveKit WebSocket URL, e.g. `wss://your-project.livekit.cloud`. |
+| `FCM_PROJECT_ID` | *(none)* | Firebase project id for push. Push disabled until both `FCM_*` vars are set. |
+| `FCM_SERVICE_ACCOUNT_JSON` | *(none)* | Firebase service-account JSON (whole file contents). Server-side secret. |
+| `GITHUB_RELEASE_REPO` | `masudibnbelat/tabut` | Repo whose latest release `GET /app/latest` reports. |
 
 ## Deploy (Render)
 
@@ -88,8 +88,10 @@ Release build: `cargo build --release`.
 
 After every registration, hourly, and on shutdown, the server backs
 the database up **AES-256-GCM-encrypted** to a private GitHub repo
-(`buraq.db.enc`, plus `avatars.enc` for profile pictures), and
-restores it on boot when the local DB is missing or empty. Media
+(`tabut.db.enc`, plus `avatars.enc` for profile pictures), and
+restores it on boot when the local DB is missing or empty. Restore
+falls back to the pre-1.5.8 filename (`buraq.db.enc`) so older
+backups still recover accounts. Media
 files are not backed up. Without the three backup variables the
 server logs `DB backup DISABLED` and runs normally — until the next
 redeploy wipes it.
@@ -118,15 +120,15 @@ visitor shared the proxy's IP and one busy landing tab could burn
 the global QR-link budget). Over the limit → `429` with a plain
 message. Limits are in-memory; a restart clears them.
 
-| Route                                                                      | Limit                           |
-| -------------------------------------------------------------------------- | ------------------------------- |
-| `POST /register`                                                           | 5 / hour                        |
-| `POST /login`                                                              | 10 / 10 min (per IP + username) |
-| `POST /link/start`                                                         | 120 / hour                      |
-| `GET /link/status`                                                         | 600 / min                       |
-| `POST /devices/register`                                                   | 10 / hour                       |
-| User lookups (`exists`, `public-key`, `profile`, `presence`, device lists) | 30 / min                        |
-| `POST /recovery/*`                                                         | 5 / hour                        |
+| Route | Limit |
+|---|---|
+| `POST /register` | 5 / hour |
+| `POST /login` | 10 / 10 min (per IP + username) |
+| `POST /link/start` | 120 / hour |
+| `GET /link/status` | 600 / min |
+| `POST /devices/register` | 10 / hour |
+| User lookups (`exists`, `public-key`, `profile`, `presence`, device lists) | 30 / min |
+| `POST /recovery/*` | 5 / hour |
 
 ## Multi-device E2EE
 
@@ -180,30 +182,30 @@ vars the route answers 503 instead of faking a token.
 Base URL locally: `http://localhost:3000`. Auth: Bearer token
 unless noted.
 
-| Method & path                                                                                                              | Auth       | What it does                                                              |
-| -------------------------------------------------------------------------------------------------------------------------- | ---------- | ------------------------------------------------------------------------- |
-| `GET /health`                                                                                                              | —          | `{"status":"ok","version":"1.5.7","phase":1}`                             |
-| `GET /app/latest`                                                                                                          | —          | Latest Android release (version, APK sizes) for the web download card     |
-| `POST /register` · `POST /login` · `POST /auth/user-form`                                                                  | —          | Create account / log in / one-form login-or-register                      |
-| `POST /account/delete`                                                                                                     | Bearer     | Delete account (recovery words required)                                  |
-| `GET /users/:username/exists` · `/public-key` · `/profile` · `/presence` · `/avatar`                                       | —          | Exact-username lookups (no listing, anti-spam)                            |
-| `POST /users/me/display-name` · `/users/me/username` · `/users/me/avatar` · `/users/me/fcm-token`                          | Bearer     | Own profile updates                                                       |
-| `POST /recovery/start` · `/confirm` · `/cancel` · `GET /recovery/status`                                                   | — / Bearer | 12-word recovery flow (24h delay, cancellable)                            |
-| `GET /ws?token=…[&device_id=…]`                                                                                            | token      | Message + signal relay (legacy slot or linked device)                     |
-| `POST /devices/register` · `GET /devices` · `DELETE /devices/:id` · `POST /devices/:id/approve`                            | Bearer     | Device lifecycle                                                          |
-| `POST /devices/:id/prekeys` · `GET /devices/:id/prekeys`                                                                   | Bearer / — | Upload / fetch a device bundle (consumes one one-time prekey)             |
-| `GET /users/:username/devices`                                                                                             | —          | A user's approved devices (what senders encrypt for)                      |
-| `POST /link/start` · `GET /link/status` · `POST /link/approve`                                                             | — / Bearer | QR sign-in flow                                                           |
-| `POST /groups` · `GET /groups/mine` · `POST /groups/:id/messages`                                                          | Bearer     | Groups: create, list, send                                                |
-| `POST /groups/:id/rename` · `/nickname` · `/members` · `/leave` · `/invite` · `GET /groups/:id`                            | Bearer     | Group management                                                          |
-| `GET /invite/:username` · `GET /invite-group/:code` · `GET /group-invite/:code`                                            | —          | Invite landing pages                                                      |
-| `POST /media/upload?kind=…` · `GET /media/:id`                                                                             | Bearer     | Chunked encrypted-media upload / download (deleted after delivery window) |
-| `POST /stories` · `GET /stories/feed` · `GET /stories/:id/media` · `/thumb` · `/view` · `/viewers` · `DELETE /stories/:id` | Bearer     | Stories                                                                   |
-| `POST /share/create` · `/join` · `/revoke` · `GET /share/info` · `GET /share/:roomId`                                      | Bearer / — | Screen/camera share sessions + browser watch page                         |
-| `GET /relay/share`                                                                                                         | token / —  | Share frame relay WebSocket (browser viewers: no token, receive-only)     |
-| `POST /calls/token`                                                                                                        | Bearer     | LiveKit join token for a 1-1 call                                         |
-| `POST /keys` · `GET /keys/:username` · `POST /prekeys` · `GET /prekeys/:username` · `GET /prekeys/me`                      | Bearer / — | Legacy key/prekey endpoints (pre-multi-device clients)                    |
-| `POST /receipts`                                                                                                           | Bearer     | Delivery/read receipts                                                    |
+| Method & path | Auth | What it does |
+|---|---|---|
+| `GET /health` | — | `{"status":"ok","version":"1.5.8","phase":1}` |
+| `GET /app/latest` | — | Latest Android release (version, APK sizes) for the web download card |
+| `POST /register` · `POST /login` · `POST /auth/user-form` | — | Create account / log in / one-form login-or-register |
+| `POST /account/delete` | Bearer | Delete account (recovery words required) |
+| `GET /users/:username/exists` · `/public-key` · `/profile` · `/presence` · `/avatar` | — | Exact-username lookups (no listing, anti-spam) |
+| `POST /users/me/display-name` · `/users/me/username` · `/users/me/avatar` · `/users/me/fcm-token` | Bearer | Own profile updates |
+| `POST /recovery/start` · `/confirm` · `/cancel` · `GET /recovery/status` | — / Bearer | 12-word recovery flow (24h delay, cancellable) |
+| `GET /ws?token=…[&device_id=…]` | token | Message + signal relay (legacy slot or linked device) |
+| `POST /devices/register` · `GET /devices` · `DELETE /devices/:id` · `POST /devices/:id/approve` | Bearer | Device lifecycle |
+| `POST /devices/:id/prekeys` · `GET /devices/:id/prekeys` | Bearer / — | Upload / fetch a device bundle (consumes one one-time prekey) |
+| `GET /users/:username/devices` | — | A user's approved devices (what senders encrypt for) |
+| `POST /link/start` · `GET /link/status` · `POST /link/approve` | — / Bearer | QR sign-in flow |
+| `POST /groups` · `GET /groups/mine` · `POST /groups/:id/messages` | Bearer | Groups: create, list, send |
+| `POST /groups/:id/rename` · `/nickname` · `/members` · `/leave` · `/invite` · `GET /groups/:id` | Bearer | Group management |
+| `GET /invite/:username` · `GET /invite-group/:code` · `GET /group-invite/:code` | — | Invite landing pages |
+| `POST /media/upload?kind=…` · `GET /media/:id` | Bearer | Chunked encrypted-media upload / download (deleted after delivery window) |
+| `POST /stories` · `GET /stories/feed` · `GET /stories/:id/media` · `/thumb` · `/view` · `/viewers` · `DELETE /stories/:id` | Bearer | Stories |
+| `POST /share/create` · `/join` · `/revoke` · `GET /share/info` · `GET /share/:roomId` | Bearer / — | Screen/camera share sessions + browser watch page |
+| `GET /relay/share` | token / — | Share frame relay WebSocket (browser viewers: no token, receive-only) |
+| `POST /calls/token` | Bearer | LiveKit join token for a 1-1 call |
+| `POST /keys` · `GET /keys/:username` · `POST /prekeys` · `GET /prekeys/:username` · `GET /prekeys/me` | Bearer / — | Legacy key/prekey endpoints (pre-multi-device clients) |
+| `POST /receipts` | Bearer | Delivery/read receipts |
 
 ## Project layout
 
@@ -232,11 +234,11 @@ tabut-server/
 
 ## Versions
 
-| Piece        | Version                         |
-| ------------ | ------------------------------- |
-| Tabut Server | **1.5.7**                       |
-| Phone app    | v3.14.4 (GitHub release v3.8.3) |
-| Tabut Web    | v1.4.30                         |
+| Piece | Version |
+|---|---|
+| Tabut Server | **1.5.8** |
+| Phone app | v3.14.4 (GitHub release v3.8.3) |
+| Tabut Web | v1.4.30 |
 
 Deploy order when server + web change together: **server first**,
 then web — and confirm `GET /health` reports the new version

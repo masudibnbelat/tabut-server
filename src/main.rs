@@ -1,4 +1,4 @@
-//! Buraq — Axum server.
+//! Tabut — Axum server.
 //!
 //! The server is ONLY a relay / postman:
 //!   * register / login by username + password (Argon2id hashes only)
@@ -91,7 +91,7 @@ async fn main() {
     // left) and AFTER maybe_restore, so public stories restored
     // from an older backup are purged too. The janitor's first
     // backup (shortly after boot) then replaces stories.enc /
-    // buraq.db.enc with the purged state — the backup files are
+    // tabut.db.enc with the purged state — the backup files are
     // replaced whole, never appended.
     match stories::delete_public_stories(&conn) {
         Ok(ids) => {
@@ -348,7 +348,7 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind server port");
-    tracing::info!(port = config.port, "buraq-server listening on {}", addr);
+    tracing::info!(port = config.port, "tabut-server listening on {}", addr);
     tracing::info!("health check: curl http://localhost:{}/health", config.port);
 
     axum::serve(

@@ -10,7 +10,9 @@
 //! THE FIX (free, no card, no DB-layer rewrite): after every register
 //! and once an hour, the whole `tabut.db` file is encrypted with
 //! AES-256-GCM and pushed to ONE private GitHub repo as
-//! `buraq.db.enc` (GitHub Contents API). On boot, if the local DB is
+//! `tabut.db.enc` (GitHub Contents API; v1.5.8 renamed it from
+//! `buraq.db.enc` — restore falls back to the legacy name). On
+//! boot, if the local DB is
 //! missing or has zero users, the backup is downloaded, decrypted
 //! and restored BEFORE `init_db` runs. If the local DB already has
 //! users it is NEVER overwritten (accounts created after a wipe must
@@ -77,7 +79,44 @@ use std::path::Path;
 use crate::state::{AppState, Config};
 
 /// Name of the encrypted backup file inside the backup repo.
-const BACKUP_PATH: &str = "buraq.db.enc";
+const BACKUP_PATH: &str = "tabut.db.enc";
+
+/// Pre-1.5.8 backup filename. Writes always use `BACKUP_PATH`;
+/// restore falls back to this name when the new one is missing
+/// or unreadable, so backups made before the rename still
+/// recover accounts.
+const LEGACY_BACKUP_PATH: &str = "buraq.db.enc";
+
+/// Restore candidates for the DB backup, newest name first.
+fn db_backup_candidates() -> [&'static str; 2] {
+    [BACKUP_PATH, LEGACY_BACKUP_PATH]
+}
+
+/// Download and decrypt the DB backup, trying the current
+/// filename first and the legacy one second. `Ok(None)` = no
+/// backup under either name; `Err` = a download failed.
+async fn fetch_db_backup_plain(cfg: &BackupConfig) -> Result<Option<Vec<u8>>, String> {
+    for path in db_backup_candidates() {
+        match download_backup(cfg, path).await? {
+            Some((_, bytes)) => match decrypt(&cfg.key, &bytes) {
+                Ok(plain) => {
+                    if path != BACKUP_PATH {
+                        tracing::info!(
+                            path,
+                            "Restoring from the legacy-named DB backup; the next backup writes the new name."
+                        );
+                    }
+                    return Ok(Some(plain));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, path, "DB backup under this name is unreadable — trying the next candidate.");
+                }
+            },
+            None => {}
+        }
+    }
+    Ok(None)
+}
 
 /// Name of the encrypted AVATAR backup file (v0.4.0): the packed
 /// avatars dir, same key, same repo — no new env vars.
@@ -194,7 +233,7 @@ fn contents_url(repo: &str, path: &str) -> String {
 
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("buraq-server")
+        .user_agent("tabut-server")
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("could not build HTTP client: {e}"))
@@ -298,7 +337,7 @@ async fn upload_backup(
     sha: Option<&str>,
 ) -> Result<(), String> {
     let mut body = json!({
-        "message": format!("Buraq backup {} {}", path, chrono::Utc::now().to_rfc3339()),
+        "message": format!("Tabut backup {} {}", path, chrono::Utc::now().to_rfc3339()),
         "content": STANDARD.encode(encrypted),
     });
     if let Some(sha) = sha {
@@ -591,19 +630,12 @@ pub async fn maybe_restore(config: &Config, cfg: &Option<BackupConfig>) {
             tracing::warn!("Local database missing or unreadable — attempting restore from GitHub backup.");
         }
     }
-    let downloaded = match download_backup(&cfg, BACKUP_PATH).await {
-        Ok(Some((_, bytes))) => bytes,
+    let plain = match fetch_db_backup_plain(&cfg).await {
+        Ok(Some(p)) => p,
         Ok(None) => {
             tracing::warn!("No GitHub backup found — starting with an empty database.");
             return;
         }
-        Err(e) => {
-            tracing::error!(error = %e, "DB backup restore failed — starting with the local database.");
-            return;
-        }
-    };
-    let plain = match decrypt(&cfg.key, &downloaded) {
-        Ok(p) => p,
         Err(e) => {
             tracing::error!(error = %e, "DB backup restore failed — starting with the local database.");
             return;
@@ -720,5 +752,15 @@ pub fn log_boot_status(cfg: &Option<BackupConfig>) {
                 "DB backup DISABLED — set GITHUB_BACKUP_TOKEN, GITHUB_BACKUP_REPO and BACKUP_KEY, or the next redeploy will wipe all accounts."
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_backup_candidates_try_new_name_first() {
+        assert_eq!(db_backup_candidates(), ["tabut.db.enc", "buraq.db.enc"]);
     }
 }

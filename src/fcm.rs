@@ -21,8 +21,9 @@
 //! killed app anywhere.
 //!
 //! Project id: `FCM_PROJECT_ID` env var wins, otherwise the
-//! `project_id` inside the service-account JSON. Firebase project
-//! for Buraq is `buraq-69`.
+//! `project_id` inside the service-account JSON. Tabut's Firebase
+//! project id is `buraq-69` (Firebase project ids cannot be
+//! renamed; the id is just an identifier).
 
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
