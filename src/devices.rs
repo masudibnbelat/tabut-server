@@ -10,7 +10,9 @@
 //!
 //! Linking flow (the QR code IS the device_id):
 //!   1. Web generates a device_id + identity keypair, calls
-//!      POST /devices/register (approved=false).
+//!      POST /devices/register (approved=false — unless the
+//!      account has no approved device yet, in which case this
+//!      device becomes the primary and starts approved, v1.5.6).
 //!   2. Web shows the QR `tabut://link-device/<device_id>?name=...`
 //!      — the phone's LinkedDevicesStore.parse() accepts exactly
 //!      `[A-Za-z0-9_-]{4,64}`, so device ids must match that.
@@ -131,7 +133,13 @@ fn device_json(d: &Device) -> serde_json::Value {
 /// one), "name"?, "platform"?, "public_key" (required, 32-byte
 /// base64 X25519)}. A device starts UNAPPROVED: it may upload
 /// prekeys, but senders cannot see it and it receives nothing
-/// until the phone approves it.
+/// until an approved device approves it — with ONE exception
+/// (v1.5.6): when the account has NO approved device yet, the
+/// registering device becomes the primary and is approved at
+/// once. Without this, an account created on the web with no
+/// phone could never get past the "Scan Now" screen: nobody
+/// existed who could approve its first device. This mirrors
+/// the phone, which self-approves as the primary device.
 #[derive(Deserialize)]
 pub struct RegisterDeviceReq {
     pub device_id: Option<String>,
@@ -181,7 +189,24 @@ pub async fn register_device(
         .map(|s| s.chars().take(32).collect::<String>());
     let now = chrono::Utc::now().timestamp();
     let db = state.db.lock().await;
-    if db::get_device(&db, &device_id)?.is_some() {
+    if let Some(existing) = db::get_device(&db, &device_id)? {
+        // Heal path (v1.5.6): my own device re-registering while
+        // the account still has no approved device — e.g. a
+        // web-only account created before this fix, stuck on
+        // the "Scan Now" screen. Approve it as the primary
+        // instead of conflicting forever.
+        if existing.user_id == user_id && db::list_approved_devices(&db, &user_id)?.is_empty() {
+            db::approve_device(&db, &device_id)?;
+            db::touch_last_active(&db, &user_id)?;
+            tracing::info!(user_id = %user_id, device_id = %device_id, "approved first device on re-register (primary)");
+            return Ok(Json(json!({
+                "device_id": existing.device_id,
+                "name": existing.name,
+                "platform": existing.platform,
+                "approved": true,
+                "created_at": existing.created_at,
+            })));
+        }
         return Err(ApiError::conflict("device_id is already registered"));
     }
     if db::count_devices(&db, &user_id)? >= MAX_DEVICES_PER_USER {
@@ -189,24 +214,31 @@ pub async fn register_device(
             "too many devices (max 10) — unlink one first",
         ));
     }
+    // First device of the account = primary: approved at once
+    // (v1.5.6). Any later device still waits for approval.
+    let approved = db::list_approved_devices(&db, &user_id)?.is_empty();
     let device = Device {
         device_id: device_id.clone(),
         user_id: user_id.clone(),
         name,
         platform,
         public_key: req.public_key.trim().to_string(),
-        approved: false,
+        approved,
         created_at: now,
         last_seen_at: None,
     };
     db::create_device(&db, &device)?;
     db::touch_last_active(&db, &user_id)?;
-    tracing::info!(user_id = %user_id, device_id = %device_id, "registered device (unapproved)");
+    if approved {
+        tracing::info!(user_id = %user_id, device_id = %device_id, "registered first device (primary, approved)");
+    } else {
+        tracing::info!(user_id = %user_id, device_id = %device_id, "registered device (unapproved)");
+    }
     Ok(Json(json!({
         "device_id": device.device_id,
         "name": device.name,
         "platform": device.platform,
-        "approved": false,
+        "approved": approved,
         "created_at": device.created_at,
     })))
 }
