@@ -12,10 +12,16 @@ and stores nothing it can read:
 | opaque E2EE envelopes, **only while the recipient is offline** — deleted on delivery / ack (max 7 days) | envelopes are never logged or decrypted |
 | encrypted media blobs — deleted after **one** download (max 24h) | media bytes are never opened or logged |
 
-**Zero-cost rule (plan page 10):** no paid service anywhere. No Twilio,
-no LiveKit Cloud, no paid DB, no paid hosting. SQLite on disk, HMAC
-tokens, self-hosted everything. Target: 10–100 users on the Oracle
-Cloud Always Free VPS (ARM, 4 cores / 24 GB RAM).
+**Zero-cost rule (plan page 10):** no paid service anywhere. SQLite on
+disk, HMAC tokens, free tiers only. Current production runs on
+Render's free tier with LiveKit Cloud's free plan for call media
+(TURN included); a self-hosted LiveKit works the same way — the
+server only needs the three `LIVEKIT_*` variables pointed at it.
+
+**Current version: 1.5.7** — rate limits key on the real client IP
+(last `X-Forwarded-For` entry behind Render's proxy; before this,
+every visitor shared the proxy's IP and one busy landing tab could
+burn the global QR-link budget), link codes live 10 minutes.
 
 ## Account lifetime — 30-day inactivity rule
 
@@ -52,7 +58,7 @@ cp .env.example .env
 cargo run
 # Listening on 0.0.0.0:3000 — health check:
 curl http://localhost:3000/health
-# {"status":"ok","version":"0.1.0","phase":1}
+# {"status":"ok","version":"1.5.7","phase":1}
 ```
 
 ## Encrypted DB backup (v0.3.0) — Render free wipes the DB on redeploy
@@ -93,9 +99,21 @@ cargo build --release
 | `GITHUB_BACKUP_TOKEN` | *(none)* | Fine-grained PAT, Contents read+write, one private repo only. Backup disabled without it. |
 | `GITHUB_BACKUP_REPO` | *(none)* | `owner/repo` of the private backup repo. |
 | `BACKUP_KEY` | *(none)* | 64 hex chars (`openssl rand -hex 32`). Never change it afterwards — old backups become unreadable. |
-| `LIVEKIT_API_KEY` | *(none)* | Your **self-hosted** LiveKit server's API key. `/calls/token` returns 503 until all three `LIVEKIT_*` vars are set. |
-| `LIVEKIT_API_SECRET` | *(none)* | That same LiveKit server's API secret. Never LiveKit Cloud — zero-cost rule. |
-| `LIVEKIT_URL` | *(none)* | Your LiveKit server's client-facing WebSocket URL, e.g. `wss://livekit.example.com`. Returned verbatim in the `/calls/token` response. |
+| `LIVEKIT_API_KEY` | *(none)* | LiveKit API key (self-hosted or LiveKit Cloud free plan). `/calls/token` returns 503 until all three `LIVEKIT_*` vars are set. |
+| `LIVEKIT_API_SECRET` | *(none)* | The matching LiveKit API secret. Server-side only — never shipped to clients. |
+| `LIVEKIT_URL` | *(none)* | LiveKit's client-facing WebSocket URL, e.g. `wss://your-project.livekit.cloud`. Returned verbatim in the `/calls/token` response. |
+| `FCM_PROJECT_ID` | *(none)* | Firebase project id for push notifications. Push is disabled until both `FCM_*` vars are set. |
+| `FCM_SERVICE_ACCOUNT_JSON` | *(none)* | Firebase service-account JSON (the whole file contents). Server-side secret. |
+| `GITHUB_RELEASE_REPO` | `masudibnbelat/tabut` | Repo whose latest release `GET /app/latest` reports for the web download card. |
+
+## Rate limits
+
+Sensitive routes are rate-limited per **real client IP** (the last
+`X-Forwarded-For` entry behind Render's proxy, socket peer
+otherwise): register 5/hour, login 10/10 min per username, link
+start 120/hour, link status 600/min, recovery 5/hour. Hitting a
+limit answers `429` with a plain message. Limits are in-memory —
+a restart clears them.
 
 ## API — full table
 
@@ -108,7 +126,7 @@ Auth: `Authorization: Bearer <token>` header, or `?token=<token>` for
 | Method & path | Auth | What it does |
 |---|---|---|
 | `GET /` | — | Server info + endpoint list. |
-| `GET /health` | — | `{"status":"ok","version":"0.1.0","phase":1}`. |
+| `GET /health` | — | `{"status":"ok","version":"1.5.7","phase":1}`. |
 | `POST /register` | — | New account. Returns `user_id`, `username`, `recovery_phrase` (**show once — the server stores only its hash**), `token`, `expires_at`. |
 | `POST /login` | — | Returns `user_id`, `username`, `token`, `expires_at`, `recovery_pending`. |
 | `GET /users/:username/exists` | — | Exact-username check: `{"username":"...","exists":true}`. No prefix search, no listing (anti-spam, plan page 2). |
