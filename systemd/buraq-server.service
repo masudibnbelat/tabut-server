@@ -1,4 +1,6 @@
-# Buraq server — systemd unit for the Oracle Always Free VPS.
+# Tabut server — systemd unit for the Oracle Always Free VPS.
+# The unit/binary/user/path names below keep the pre-rename name
+# until the dual-binary migration lands.
 # Install:
 #   sudo cp systemd/buraq-server.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
@@ -12,7 +14,7 @@
 # nginx) in front of it terminates TLS on port 443.
 
 [Unit]
-Description=Buraq server (Axum relay)
+Description=Tabut server (Axum relay)
 After=network-online.target
 Wants=network-online.target
 

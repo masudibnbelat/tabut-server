@@ -1,16 +1,16 @@
-# Buraq server — optional multi-stage Dockerfile.
+# Tabut server — optional multi-stage Dockerfile.
 #
 # Docker is NOT required and NOT the recommended path: the recommended
 # deploy is the plain release binary + systemd (see README.md), which
 # uses less RAM on the small Always Free VPS. This file exists only if
 # you already run containers on the VPS.
 #
-#   docker build -t buraq-server .
-#   docker run -d --name buraq-server --restart unless-stopped \
+#   docker build -t tabut-server .
+#   docker run -d --name tabut-server --restart unless-stopped \
 #     -p 127.0.0.1:3000:3000 \
 #     -e TOKEN_SECRET="$(openssl rand -hex 32)" \
-#     -v buraq-data:/app/data \
-#     buraq-server
+#     -v tabut-data:/app/data \
+#     tabut-server
 
 # Do NOT pin a Rust version here. Every build resolves the newest
 # crates, and the newest crates keep needing newer Rust: 1.82 failed
@@ -34,6 +34,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && cargo build --release
 
 FROM debian:bookworm-slim
+# The runtime user, binary name and DB filename below keep the
+# pre-rename name until the dual-binary migration lands; the
+# image/container/volume names above are free to choose.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
