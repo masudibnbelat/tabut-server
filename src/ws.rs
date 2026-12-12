@@ -460,7 +460,19 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String, devi
             let text = match msg {
                 Message::Text(t) => t,
                 Message::Close(_) => break,
-                _ => continue, // Binary / Ping / Pong: ignore (axum answers pings).
+                Message::Ping(_) | Message::Pong(_) => {
+                    // A protocol ping is proof of life too
+                    // (v1.5.10). The phone's OkHttp heartbeat is
+                    // a protocol ping, not a text frame — not
+                    // counting it marked every app socket stale
+                    // 60s after connect, so live delivery was
+                    // refused and messages only surfaced on the
+                    // next reconnect. (Axum still answers the
+                    // ping itself.)
+                    mark_alive(&state2, &user_id2, &device_id2).await;
+                    continue;
+                }
+                _ => continue, // Binary: ignore.
             };
             if let Err(e) = handle_frame(&state2, &user_id2, &device_id2, &text).await {
                 tracing::warn!(user_id = %user_id2, error = %e, "bad websocket frame");

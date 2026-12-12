@@ -9,7 +9,7 @@ Rust + Axum · SQLite · WebSocket relay · multi-device E2EE · screen/camera s
 ![Rust](https://img.shields.io/badge/Rust-Axum-orange?logo=rust)
 ![SQLite](https://img.shields.io/badge/SQLite-embedded-blue?logo=sqlite)
 ![E2EE](https://img.shields.io/badge/E2EE-server--blind-green)
-![Version](https://img.shields.io/badge/version-1.5.9-blue)
+![Version](https://img.shields.io/badge/version-1.5.10-blue)
 
 </div>
 
@@ -44,7 +44,7 @@ cp .env.example .env        # set a real TOKEN_SECRET: openssl rand -hex 32
 # 3. Run (creates data/tabut.db on first start)
 cargo run
 curl http://localhost:3000/health
-# {"status":"ok","version":"1.5.9","phase":1}
+# {"status":"ok","version":"1.5.10","phase":1}
 ```
 
 Release build: `cargo build --release`.
@@ -187,7 +187,7 @@ unless noted.
 
 | Method & path | Auth | What it does |
 |---|---|---|
-| `GET /health` | — | `{"status":"ok","version":"1.5.9","phase":1}` |
+| `GET /health` | — | `{"status":"ok","version":"1.5.10","phase":1}` |
 | `GET /app/latest` | — | Latest Android release (version, APK sizes) for the web download card |
 | `POST /register` · `POST /login` · `POST /auth/user-form` | — | Create account / log in / one-form login-or-register |
 | `POST /account/delete` | Bearer | Delete account (recovery words required) |
@@ -239,7 +239,7 @@ tabut-server/
 
 | Piece | Version |
 |---|---|
-| Tabut Server | **1.5.9** |
+| Tabut Server | **1.5.10** |
 | Phone app | v3.14.4 (GitHub release v3.8.3) |
 | Tabut Web | v1.4.30 |
 
