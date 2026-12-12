@@ -10,9 +10,11 @@
 //!
 //! Linking flow (the QR code IS the device_id):
 //!   1. Web generates a device_id + identity keypair, calls
-//!      POST /devices/register (approved=false — unless the
-//!      account has no approved device yet, in which case this
-//!      device becomes the primary and starts approved, v1.5.6).
+//!      POST /devices/register (approved=true at once, v1.5.9:
+//!      registering needs the account's own session token, which
+//!      only a username+password login or a QR link approval
+//!      hands out — so a password login goes straight to the
+//!      chats, with no QR approval gate in between).
 //!   2. Web shows the QR `tabut://link-device/<device_id>?name=...`
 //!      — the phone's LinkedDevicesStore.parse() accepts exactly
 //!      `[A-Za-z0-9_-]{4,64}`, so device ids must match that.
@@ -131,15 +133,16 @@ fn device_json(d: &Device) -> serde_json::Value {
 /// POST /devices/register — register a device for my account.
 /// Body: {"device_id"? (client-generated, else the server makes
 /// one), "name"?, "platform"?, "public_key" (required, 32-byte
-/// base64 X25519)}. A device starts UNAPPROVED: it may upload
-/// prekeys, but senders cannot see it and it receives nothing
-/// until an approved device approves it — with ONE exception
-/// (v1.5.6): when the account has NO approved device yet, the
-/// registering device becomes the primary and is approved at
-/// once. Without this, an account created on the web with no
-/// phone could never get past the "Scan Now" screen: nobody
-/// existed who could approve its first device. This mirrors
-/// the phone, which self-approves as the primary device.
+/// base64 X25519)}. The device starts APPROVED (v1.5.9):
+/// registering requires the account owner's own session token,
+/// and that token is only handed out by a username+password
+/// login (or by approving a QR link). Whoever holds it has
+/// already proven they own the account, so there is no second
+/// QR-approval gate after a password login — the browser goes
+/// straight to the chats, phone or no phone. (v1.5.6 approved
+/// only the first device; accounts that already had a phone
+/// still deadlocked a password-login browser on the "Scan
+/// Now" screen, which is the bug this removes.)
 #[derive(Deserialize)]
 pub struct RegisterDeviceReq {
     pub device_id: Option<String>,
@@ -190,15 +193,15 @@ pub async fn register_device(
     let now = chrono::Utc::now().timestamp();
     let db = state.db.lock().await;
     if let Some(existing) = db::get_device(&db, &device_id)? {
-        // Heal path (v1.5.6): my own device re-registering while
-        // the account still has no approved device — e.g. a
-        // web-only account created before this fix, stuck on
-        // the "Scan Now" screen. Approve it as the primary
-        // instead of conflicting forever.
-        if existing.user_id == user_id && db::list_approved_devices(&db, &user_id)?.is_empty() {
+        // Heal path (v1.5.9): my own device re-registering while
+        // still unapproved — e.g. a browser that password-logged
+        // in before this fix and got stuck on the "Scan Now"
+        // screen. The caller holds the account's own token, so
+        // approve it instead of conflicting forever.
+        if existing.user_id == user_id && !existing.approved {
             db::approve_device(&db, &device_id)?;
             db::touch_last_active(&db, &user_id)?;
-            tracing::info!(user_id = %user_id, device_id = %device_id, "approved first device on re-register (primary)");
+            tracing::info!(user_id = %user_id, device_id = %device_id, "approved own device on re-register");
             return Ok(Json(json!({
                 "device_id": existing.device_id,
                 "name": existing.name,
@@ -214,9 +217,9 @@ pub async fn register_device(
             "too many devices (max 10) — unlink one first",
         ));
     }
-    // First device of the account = primary: approved at once
-    // (v1.5.6). Any later device still waits for approval.
-    let approved = db::list_approved_devices(&db, &user_id)?.is_empty();
+    // Approved at once (v1.5.9): the caller's token already
+    // proves account ownership (password login or QR link).
+    let approved = true;
     let device = Device {
         device_id: device_id.clone(),
         user_id: user_id.clone(),
@@ -229,11 +232,7 @@ pub async fn register_device(
     };
     db::create_device(&db, &device)?;
     db::touch_last_active(&db, &user_id)?;
-    if approved {
-        tracing::info!(user_id = %user_id, device_id = %device_id, "registered first device (primary, approved)");
-    } else {
-        tracing::info!(user_id = %user_id, device_id = %device_id, "registered device (unapproved)");
-    }
+    tracing::info!(user_id = %user_id, device_id = %device_id, "registered device (approved)");
     Ok(Json(json!({
         "device_id": device.device_id,
         "name": device.name,
@@ -244,8 +243,8 @@ pub async fn register_device(
 }
 
 /// GET /devices — list my devices, oldest first, approved and
-/// unapproved alike (the web polls this while waiting for the
-/// phone to approve its device).
+/// unapproved alike (Linked devices list; older web builds
+/// also polled this while waiting for phone approval).
 pub async fn list_devices(
     State(state): State<AppState>,
     headers: HeaderMap,
