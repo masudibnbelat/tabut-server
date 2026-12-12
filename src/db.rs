@@ -1022,6 +1022,24 @@ pub fn envelope_exists(conn: &Connection, id: &str) -> bool {
     n > 0
 }
 
+/// Like envelope_exists, but across BOTH stores (v1.5.11):
+/// device copies live in pending_device_envelopes, and the
+/// delayed-unacked push must see those too. envelope_exists
+/// keeps its legacy-table meaning for its existing callers.
+pub fn envelope_exists_any(conn: &Connection, id: &str) -> bool {
+    if envelope_exists(conn, id) {
+        return true;
+    }
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pending_device_envelopes WHERE envelope_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    n > 0
+}
+
 // ---- Media ---------------------------------------------------------------
 
 pub fn store_media(

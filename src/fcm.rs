@@ -86,6 +86,17 @@ pub fn load_service_account() -> Result<ServiceAccount, String> {
 /// Startup check (v0.6.1): log whether FCM can actually sign, so a
 /// bad key is visible in the boot log instead of only when the first
 /// push fails. Logs lengths only, never key material.
+/// Whether pushes can actually send (v1.5.11): service account
+/// present, parses, and its key signs. Reported as a plain bool
+/// on /health so a missing Render env var is visible without
+/// digging through logs. Never exposes key material.
+pub fn is_configured() -> bool {
+    match load_service_account() {
+        Ok(creds) => build_jwt(&creds).is_ok(),
+        Err(_) => false,
+    }
+}
+
 pub fn log_boot_status() {
     match load_service_account() {
         Ok(creds) => match build_jwt(&creds) {

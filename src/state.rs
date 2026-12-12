@@ -146,6 +146,13 @@ pub struct AppState {
     /// (who may join, password hash) stays in `share_sessions`;
     /// this map only holds the live sockets.
     pub relay_rooms: Arc<Mutex<HashMap<String, RelayRoom>>>,
+    /// Last FCM message-push per recipient user id (v1.5.11).
+    /// A modern send is one envelope copy PER DEVICE, so an
+    /// offline recipient would otherwise get one push per copy
+    /// of the same message. The first copy pushes; copies (or
+    /// further messages) inside a few seconds skip — the first
+    /// push already woke the phone and its sync collects all.
+    pub last_message_push: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 /// A call offer waiting for an offline callee (v0.6.0 push-to-ring).

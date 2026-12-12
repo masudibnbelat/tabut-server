@@ -587,6 +587,24 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String, devi
     tracing::info!(user_id = %user_id, "websocket disconnected");
 }
 
+/// Claim the right to send an FCM message push to this user
+/// (v1.5.11): true at most once per 4 seconds per recipient.
+/// A modern send is one envelope copy per device; without this
+/// an offline phone would get one push per copy. The first push
+/// wakes the app and its sync collects every stored copy, so
+/// skipping the rest loses nothing.
+async fn claim_message_push(state: &AppState, to_user_id: &str) -> bool {
+    let mut map = state.last_message_push.lock().await;
+    let now = std::time::Instant::now();
+    if let Some(last) = map.get(to_user_id) {
+        if now.duration_since(*last) < std::time::Duration::from_secs(4) {
+            return false;
+        }
+    }
+    map.insert(to_user_id.to_string(), now);
+    true
+}
+
 async fn handle_frame(
     state: &AppState,
     from_user_id: &str,
@@ -738,7 +756,7 @@ async fn handle_frame(
                         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
                         let still_stored = {
                             let db = push_state.db.lock().await;
-                            db::envelope_exists(&db, &push_envelope_id)
+                            db::envelope_exists_any(&db, &push_envelope_id)
                         };
                         if !still_stored {
                             return;
@@ -762,6 +780,9 @@ async fn handle_frame(
                             ("from_user".to_string(), from_username.clone()),
                             ("preview".to_string(), "New message".to_string()),
                         ];
+                        if !claim_message_push(&push_state, &push_to_user_id).await {
+                            return;
+                        }
                         delivery::try_send_fcm_push(
                             &push_state,
                             fcm_token,
@@ -774,9 +795,11 @@ async fn handle_frame(
                     });
                 }
             } else {
-                if is_device_send {
-                    // No FCM for a device: the stored copy waits
-                    // for the device to connect.
+                if is_sync {
+                    // Own-device sync copy: no push — the sender's
+                    // other device picks the stored copy up on
+                    // connect, and pushing would notify the sender
+                    // about their own message.
                     reply_to(state, from_user_id, from_device_id, &json!({"type": "queued", "id": envelope_id})).await;
                 } else {
                     // Fetch the sender username + the recipient's FCM
@@ -806,6 +829,7 @@ async fn handle_frame(
                         ("from_user".to_string(), from_username.clone()),
                         ("preview".to_string(), "New message".to_string()),
                     ];
+                    if claim_message_push(state, &to_user_id).await {
                     delivery::try_send_fcm_push(
                         state,
                         fcm_token,
@@ -815,6 +839,7 @@ async fn handle_frame(
                         &data,
                     )
                     .await;
+                    }
                     reply_to(state, from_user_id, from_device_id, &json!({"type": "queued", "id": envelope_id})).await;
                 }
             }
@@ -1522,6 +1547,7 @@ mod tests {
             pending_calls: Arc::new(Mutex::new(HashMap::new())),
             share_app_viewers: Arc::new(Mutex::new(HashMap::new())),
             relay_rooms: Arc::new(Mutex::new(HashMap::new())),
+            last_message_push: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

@@ -129,6 +129,7 @@ async fn main() {
         pending_calls: Arc::new(Mutex::new(HashMap::new())),
         share_app_viewers: Arc::new(Mutex::new(HashMap::new())),
         relay_rooms: Arc::new(Mutex::new(HashMap::new())),
+        last_message_push: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // Hourly janitor: drop envelopes older than 7 days and media older

@@ -114,7 +114,7 @@ pub async fn root() -> Json<serde_json::Value> {
 }
 
 pub async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION"), "phase": 1 }))
+    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION"), "phase": 1, "fcm": crate::fcm::is_configured() }))
 }
 
 // ---------------------------------------------------------------------------
