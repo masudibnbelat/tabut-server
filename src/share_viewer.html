@@ -50,6 +50,12 @@
       }
       .hbtn:hover { background: rgba(0,0,0,.65); }
       .hbtn.on { background: #2C6BED; border-color: #2C6BED; }
+      /* Speaker toggle: a real tap target on phones. */
+      .hbtn.icon {
+        width: 44px; height: 44px; padding: 0; flex: none;
+        display: flex; align-items: center; justify-content: center;
+      }
+      .hbtn.icon svg { width: 23px; height: 23px; display: block; }
       /* Browsers block audible autoplay until a tap: this button
       appears when audio arrives while the AudioContext is still
       suspended, and resumes it. */
@@ -136,7 +142,7 @@
       <span class="kind" id="kindLabel">Live share</span>
       <div class="spacer"></div>
       <span class="badge" id="liveBadge">LIVE</span>
-      <button class="hbtn" id="muteBtn" type="button">Mute</button>
+      <button class="hbtn icon" id="muteBtn" type="button" aria-label="Speaker on" aria-pressed="true" title="Speaker on/off"></button>
       <button class="hbtn" id="fsBtn" type="button">Fullscreen</button>
     </header>
     <button class="taplisten" id="tapListen" type="button">Tap to listen</button>
@@ -203,6 +209,7 @@
       var videoBusy = false;
       var pendingVideo = null;    // latest frame waiting to decrypt
       var audioChain = Promise.resolve();
+      var audioPending = 0;
       var audioCtx = null;
       var gainNode = null;
       var nextAudioTime = 0;
@@ -275,12 +282,25 @@
         if (document.fullscreenElement) { document.exitFullscreen(); }
         else if (document.documentElement.requestFullscreen) { document.documentElement.requestFullscreen(); }
       });
+      // Speaker toggle (default ON, as before): whether the
+      // host's mic is heard on THIS device. Off silences
+      // already-queued audio at once via the gain node;
+      // on resumes the AudioContext inside the tap gesture
+      // so browsers allow sound.
+      var SPEAKER_ON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>';
+      var SPEAKER_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></svg>';
+      function renderSpeaker() {
+        els.mute.innerHTML = muted ? SPEAKER_OFF : SPEAKER_ON;
+        els.mute.className = "hbtn icon" + (muted ? " on" : "");
+        els.mute.setAttribute("aria-label", muted ? "Speaker off" : "Speaker on");
+        els.mute.setAttribute("aria-pressed", muted ? "false" : "true");
+      }
+      renderSpeaker();
       els.mute.addEventListener("click", function () {
         muted = !muted;
-        els.mute.textContent = muted ? "Unmute" : "Mute";
-        els.mute.className = "hbtn" + (muted ? " on" : "");
+        renderSpeaker();
         if (gainNode) gainNode.gain.value = muted ? 0 : 1;
-        if (!muted) resumeAudio();
+        if (!muted) { ensureAudio(); resumeAudio(); }
       });
       els.tapListen.addEventListener("click", resumeAudio);
 
@@ -348,10 +368,18 @@
         if (!plain) { noteDecryptFail(); return; }
         var blob = new Blob([plain], { type: "image/jpeg" });
         var url = URL.createObjectURL(blob);
+        // Decode off-screen first, then swap: the shown frame
+        // is always fully decoded (no half-painted frame),
+        // and because queueVideo keeps only the newest
+        // waiting frame, a slow decode drops stale frames
+        // instead of building up lag.
+        var probe = new Image();
+        probe.src = url;
+        if (probe.decode) { try { await probe.decode(); } catch (e) { /* show it anyway */ } }
         var old = currentUrl;
         currentUrl = url;
-        els.frame.onload = function () { if (old) URL.revokeObjectURL(old); };
         els.frame.src = url;
+        if (old) URL.revokeObjectURL(old);
         els.frame.className = "on";
         if (!gotFrame) {
           gotFrame = true;
@@ -378,6 +406,9 @@
       async function playAudioFrame(frame) {
         var plain = await decryptFrame(frame.kind, frame.seq, frame.nonce, frame.ciphertext);
         if (!plain) { noteDecryptFail(); return; }
+        // Speaker off: don't build/schedule buffers at all.
+        // Queued sound was already silenced by the gain node.
+        if (muted) return;
         if (!ensureAudio()) return;
         var bytes = new Uint8Array(plain);
         var count = Math.floor(bytes.length / 2);
@@ -419,8 +450,14 @@
           queueVideo(frame);
         } else {
           // Audio decrypts in arrival order on a promise chain,
-          // so chunks never play out of sequence.
-          audioChain = audioChain.then(function () { return playAudioFrame(frame); });
+          // so chunks never play out of sequence. Cap the
+          // backlog: if decrypt ever falls far behind, old
+          // chunks are dropped instead of playing ever later.
+          if (audioPending > 30) return;
+          audioPending++;
+          audioChain = audioChain.then(function () {
+            return playAudioFrame(frame);
+          }).then(function () { audioPending--; }, function () { audioPending--; });
         }
       }
 
