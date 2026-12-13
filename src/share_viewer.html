@@ -6,7 +6,8 @@
     <title>Tabut — Live Share</title>
     <!-- v1.3.0 — built-in relay viewer. No external SDK, no CDN:
     this page joins the server's own /relay/share WebSocket as a
-    receive-only web viewer, derives the E2E key locally with
+    web viewer (watching, plus optional own camera/mic
+    publishing to the host), derives the E2E key locally with
     WebCrypto (HKDF-SHA256 over the link password, salt = room
     id, info = "tabut-relay-v1"), decrypts AES-256-GCM frames
     in the browser, draws JPEG video into an <img> and plays
@@ -129,6 +130,23 @@
         background: #ffc107; border: 1px solid rgba(255,255,255,.35);
         transition: background .3s;
       }
+      .selfview {
+        position: fixed; right: 14px; z-index: 9;
+        bottom: calc(54px + env(safe-area-inset-bottom, 0px));
+        width: 118px; aspect-ratio: 3 / 4; object-fit: cover;
+        border-radius: 14px; border: 1px solid rgba(255,255,255,.4);
+        background: #111; display: none; transform: scaleX(-1);
+      }
+      .selfview.on { display: block; }
+      .toast {
+        position: fixed; left: 50%; transform: translateX(-50%); z-index: 12;
+        bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+        background: rgba(20,20,20,.92); color: #fff;
+        border: 1px solid rgba(255,255,255,.3); border-radius: 999px;
+        padding: 10px 18px; font-size: 14px; font-weight: 600;
+        display: none; max-width: 92vw; text-align: center;
+      }
+      .toast.on { display: block; }
       .netdot.good { background: #34c759; }
       .netdot.slow { background: #ffc107; }
       .netdot.bad { background: #e5484d; animation: netpulse .65s ease-in-out infinite alternate; }
@@ -142,10 +160,15 @@
       <span class="kind" id="kindLabel">Live share</span>
       <div class="spacer"></div>
       <span class="badge" id="liveBadge">LIVE</span>
+      <button class="hbtn icon" id="camBtn" type="button" aria-label="Camera off" aria-pressed="false" title="Camera on/off"></button>
+      <button class="hbtn icon" id="micBtn" type="button" aria-label="Mic off" aria-pressed="false" title="Mic on/off"></button>
       <button class="hbtn icon" id="muteBtn" type="button" aria-label="Speaker on" aria-pressed="true" title="Speaker on/off"></button>
       <button class="hbtn" id="fsBtn" type="button">Fullscreen</button>
     </header>
     <button class="taplisten" id="tapListen" type="button">Tap to listen</button>
+    <video class="selfview" id="selfView" autoplay muted playsinline></video>
+    <canvas id="selfCanvas" width="2" height="2" style="display:none"></canvas>
+    <div class="toast" id="toast" role="status"></div>
     <main>
       <div class="stage">
         <img id="frame" alt="Live shared screen">
@@ -195,6 +218,11 @@
         micChip: document.getElementById("micChip"),
         camOff: document.getElementById("camOff"),
         mute: document.getElementById("muteBtn"),
+        camBtn: document.getElementById("camBtn"),
+        micBtn: document.getElementById("micBtn"),
+        selfView: document.getElementById("selfView"),
+        selfCanvas: document.getElementById("selfCanvas"),
+        toast: document.getElementById("toast"),
         fs: document.getElementById("fsBtn"),
         tapListen: document.getElementById("tapListen")
       };
@@ -266,6 +294,8 @@
         els.badge.className = "badge";
         showPanel("Share ended", message || "The host stopped sharing.", false, false);
         setStatus("Share ended");
+        stopPublishing();
+        releaseWakeLock();
         stopAudio();
         if (ws) { try { ws.close(); } catch (e) {} }
       }
@@ -274,6 +304,8 @@
         els.badge.className = "badge";
         showPanel("Could not open this share", message, false, true);
         setStatus("Error");
+        stopPublishing();
+        releaseWakeLock();
         stopAudio();
       }
 
@@ -299,10 +331,240 @@
       els.mute.addEventListener("click", function () {
         muted = !muted;
         renderSpeaker();
-        if (gainNode) gainNode.gain.value = muted ? 0 : 1;
+        if (gainNode) gainNode.gain.value = muted ? 0 : 1.6;
         if (!muted) { ensureAudio(); resumeAudio(); }
       });
       els.tapListen.addEventListener("click", resumeAudio);
+      // ---- publishing own camera / mic (link viewer) ----
+      // Same wire protocol as the app viewer: binary frames
+      // [kind 1=video/2=audio][seq u32 BE][nonce 12][AES-GCM
+      // ciphertext], AAD "room|kind|seq", server prepends the
+      // viewer role byte and forwards to the host only.
+      // Default OFF both; permission is asked only on tap.
+      var camOn = false;
+      var micOn = false;
+      var camStream = null;
+      var micStream = null;
+      var camTimer = null;
+      var camEncoding = false;
+      var micCtx = null;
+      var micNodes = null;
+      var videoSeq = 0;
+      var audioSeq = 0;
+      var hostVideoOn = true;
+      var toastTimer = null;
+
+      function showToast(text) {
+        els.toast.textContent = text;
+        els.toast.className = "toast on";
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { els.toast.className = "toast"; }, 3600);
+      }
+      function sendMediaState() {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "media-state", video: camOn, mic: micOn }));
+        }
+      }
+      async function encryptFrame(kindByte, payload) {
+        var seq = kindByte === 1 ? videoSeq++ : audioSeq++;
+        var nonce = crypto.getRandomValues(new Uint8Array(12));
+        var sealed = new Uint8Array(await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: nonce, additionalData: aadFor(kindByte, seq, 0), tagLength: 128 },
+          key, payload));
+        var out = new Uint8Array(5 + 12 + sealed.length);
+        out[0] = kindByte;
+        new DataView(out.buffer).setUint32(1, seq, false);
+        out.set(nonce, 5);
+        out.set(sealed, 17);
+        return out;
+      }
+      async function sendFrame(kindByte, payload) {
+        if (!ws || ws.readyState !== WebSocket.OPEN || !key || finished) return;
+        if (kindByte === 1 && ws.bufferedAmount > 160 * 1024) return; // drop stale video
+        var frame = await encryptFrame(kindByte, payload);
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(frame);
+      }
+      function updateSelfPreview() {
+        // Opposite big only: no self view while a host frame
+        // is up. Small self preview only before the first
+        // host frame / while the host camera is off.
+        var show = camOn && (!gotFrame || !hostVideoOn);
+        els.selfView.className = "selfview" + (show ? " on" : "");
+      }
+      var CAM_ON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>';
+      var CAM_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.7 6H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h11"/><path d="m22 8-6 4 6 4V8Z"/><line x1="2" y1="2" x2="22" y2="22"/></svg>';
+      var MIC_ON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>';
+      var MIC_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9v3a3 3 0 0 0 5.1 2.1M15 10V5a3 3 0 0 0-5.9-.6"/><path d="M19 10v2a7 7 0 0 1-11.5 5.3M5 10v2a7 7 0 0 0 2 5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="2" x2="22" y2="22"/></svg>';
+      function renderPublishButtons() {
+        els.camBtn.innerHTML = camOn ? CAM_ON : CAM_OFF;
+        els.camBtn.className = "hbtn icon" + (camOn ? " on" : "");
+        els.camBtn.setAttribute("aria-label", camOn ? "Camera on" : "Camera off");
+        els.camBtn.setAttribute("aria-pressed", camOn ? "true" : "false");
+        els.micBtn.innerHTML = micOn ? MIC_ON : MIC_OFF;
+        els.micBtn.className = "hbtn icon" + (micOn ? " on" : "");
+        els.micBtn.setAttribute("aria-label", micOn ? "Mic on" : "Mic off");
+        els.micBtn.setAttribute("aria-pressed", micOn ? "true" : "false");
+      }
+      function captureLoop() {
+        if (!camOn) return;
+        camTimer = setTimeout(captureLoop, 140);
+        var video = els.selfView;
+        if (camEncoding || video.readyState < 2 || !video.videoWidth) return;
+        var scale = Math.min(1, 720 / video.videoWidth);
+        var w = Math.max(2, Math.round(video.videoWidth * scale));
+        var h = Math.max(2, Math.round(video.videoHeight * scale));
+        var canvas = els.selfCanvas;
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
+        var ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(video, 0, 0, w, h);
+        camEncoding = true;
+        canvas.toBlob(function (blob) {
+          if (!blob || !camOn) { camEncoding = false; return; }
+          blob.arrayBuffer().then(function (buf) {
+            return sendFrame(1, new Uint8Array(buf));
+          }).then(function () { camEncoding = false; }, function () { camEncoding = false; });
+        }, "image/jpeg", 0.55);
+      }
+      function stopCamera(sendState) {
+        camOn = false;
+        if (camTimer) { clearTimeout(camTimer); camTimer = null; }
+        if (camStream) { camStream.getTracks().forEach(function (t) { t.stop(); }); camStream = null; }
+        els.selfView.srcObject = null;
+        renderPublishButtons();
+        updateSelfPreview();
+        if (sendState) sendMediaState();
+      }
+      async function toggleCamera() {
+        if (camOn) { stopCamera(true); return; }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showToast("Camera needs a secure (HTTPS) page in this browser.");
+          return;
+        }
+        try {
+          camStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "user", width: { ideal: 720 } },
+            audio: false
+          });
+        } catch (e) {
+          showToast("Camera permission was not allowed — you can still watch.");
+          return;
+        }
+        if (finished) { camStream.getTracks().forEach(function (t) { t.stop(); }); camStream = null; return; }
+        camOn = true;
+        els.selfView.srcObject = camStream;
+        var track = camStream.getVideoTracks()[0];
+        if (track) track.addEventListener("ended", function () { if (camOn) stopCamera(true); });
+        renderPublishButtons();
+        updateSelfPreview();
+        sendMediaState();
+        captureLoop();
+      }
+      function stopMic(sendState) {
+        micOn = false;
+        if (micNodes) {
+          try { micNodes.processor.disconnect(); } catch (e) {}
+          try { micNodes.gain.disconnect(); } catch (e) {}
+          try { micNodes.source.disconnect(); } catch (e) {}
+          micNodes = null;
+        }
+        if (micCtx) { micCtx.close().catch(function () {}); micCtx = null; }
+        if (micStream) { micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null; }
+        renderPublishButtons();
+        if (sendState) sendMediaState();
+      }
+      async function toggleMic() {
+        if (micOn) { stopMic(true); return; }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showToast("Mic needs a secure (HTTPS) page in this browser.");
+          return;
+        }
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true },
+            video: false
+          });
+        } catch (e) {
+          showToast("Mic permission was not allowed — you can still watch and listen.");
+          return;
+        }
+        if (finished) { micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null; return; }
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) {
+          micStream.getTracks().forEach(function (t) { t.stop(); });
+          micStream = null;
+          showToast("This browser cannot send mic audio.");
+          return;
+        }
+        micCtx = new AC();
+        if (micCtx.state === "suspended") micCtx.resume();
+        var source = micCtx.createMediaStreamSource(micStream);
+        var gain = micCtx.createGain();
+        gain.gain.value = 1.8; // mic was too quiet at unity gain
+        var processor = micCtx.createScriptProcessor(2048, 1, 1);
+        var ratio = micCtx.sampleRate / 16000;
+        var pending = [];
+        processor.onaudioprocess = function (e) {
+          if (!micOn) return;
+          var input = e.inputBuffer.getChannelData(0);
+          var outLen = Math.floor(input.length / ratio);
+          for (var i = 0; i < outLen; i++) {
+            var v = input[Math.floor(i * ratio)];
+            pending.push(Math.max(-32768, Math.min(32767, Math.round(v * 32767))));
+          }
+          while (pending.length >= 640) {
+            var chunk = pending.slice(0, 640);
+            pending = pending.slice(640);
+            var bytes = new Uint8Array(1280);
+            var view = new DataView(bytes.buffer);
+            for (var j = 0; j < 640; j++) view.setInt16(j * 2, chunk[j], true);
+            sendFrame(2, bytes);
+          }
+        };
+        source.connect(gain);
+        gain.connect(processor);
+        // Output is never written (silence); connecting only
+        // keeps onaudioprocess firing — no feedback path.
+        processor.connect(micCtx.destination);
+        micNodes = { source: source, gain: gain, processor: processor };
+        var track = micStream.getAudioTracks()[0];
+        if (track) track.addEventListener("ended", function () { if (micOn) stopMic(true); });
+        micOn = true;
+        renderPublishButtons();
+        sendMediaState();
+      }
+      function stopPublishing() {
+        if (camOn) stopCamera(false);
+        if (micOn) stopMic(false);
+      }
+      // Screen must not turn off while watching: Wake Lock
+      // while connected/live, released when the share ends,
+      // re-acquired when the tab becomes visible again
+      // (browsers auto-release it on hide). Silent if the
+      // API is missing (older Safari) or refused.
+      var wakeLock = null;
+      async function acquireWakeLock() {
+        if (finished || wakeLock || !navigator.wakeLock) return;
+        try {
+          wakeLock = await navigator.wakeLock.request("screen");
+          wakeLock.addEventListener("release", function () { wakeLock = null; });
+        } catch (e) { wakeLock = null; }
+      }
+      function releaseWakeLock() {
+        if (wakeLock) { wakeLock.release().catch(function () {}); wakeLock = null; }
+      }
+      els.camBtn.addEventListener("click", function () { toggleCamera(); });
+      els.micBtn.addEventListener("click", function () { toggleMic(); });
+      renderPublishButtons();
+      window.addEventListener("pagehide", stopPublishing);
+      document.addEventListener("visibilitychange", function () {
+        // Tracks keep running in background tabs on desktop;
+        // only a finished share stops publishing (showEnded).
+        updateSelfPreview();
+        if (document.visibilityState === "visible" && !finished) acquireWakeLock();
+      });
+
 
       function resumeAudio() {
         if (audioCtx && audioCtx.state === "suspended") {
@@ -321,7 +583,8 @@
         if (!AC) return false;
         audioCtx = new AC();
         gainNode = audioCtx.createGain();
-        gainNode.gain.value = muted ? 0 : 1;
+        // 1.6: host mic was too quiet on headphones at unity gain.
+        gainNode.gain.value = muted ? 0 : 1.6;
         gainNode.connect(audioCtx.destination);
         nextAudioTime = 0;
         if (audioCtx.state === "suspended") els.tapListen.className = "taplisten on";
@@ -383,6 +646,7 @@
         els.frame.className = "on";
         if (!gotFrame) {
           gotFrame = true;
+          updateSelfPreview();
           hidePanel();
           els.badge.className = "badge on";
           setStatus(hostName ? "Watching " + hostName : "Live");
@@ -423,9 +687,10 @@
         }
         var now = audioCtx.currentTime;
         // Simple jitter queue: schedule back-to-back, but if we
-        // are ever more than ~0.6 s ahead (a burst after a stall)
-        // drop the backlog and resync near "now".
-        if (nextAudioTime < now + 0.05 || nextAudioTime > now + 0.6) {
+        // are ever more than ~0.35 s ahead (a burst after a stall)
+        // drop the backlog and resync near "now" — tighter than
+        // the old 0.6 s so voice does not lag behind the picture.
+        if (nextAudioTime < now + 0.05 || nextAudioTime > now + 0.35) {
           nextAudioTime = now + 0.05;
         }
         var src = audioCtx.createBufferSource();
@@ -453,7 +718,7 @@
           // so chunks never play out of sequence. Cap the
           // backlog: if decrypt ever falls far behind, old
           // chunks are dropped instead of playing ever later.
-          if (audioPending > 30) return;
+          if (audioPending > 15) return;
           audioPending++;
           audioChain = audioChain.then(function () {
             return playAudioFrame(frame);
@@ -470,6 +735,11 @@
           hostName = msg.host_username || hostName;
           els.kind.textContent = kindName === "camera" ? "Camera share" : "Screen share";
           reconnectAttempts = 0;
+          // Publishing survives a socket drop (tracks keep
+          // running, seq keeps counting); tell the host the
+          // current camera/mic state again after rejoining.
+          if (camOn || micOn) sendMediaState();
+          acquireWakeLock();
           if (gotFrame && !hostAway) {
             // Rejoined after a drop: the picture is already
             // up, so go straight back to watching.
@@ -508,8 +778,10 @@
         } else if (msg.type === "ended") {
           showEnded(msg.message);
         } else if (msg.type === "peer-media") {
+          hostVideoOn = !!msg.video;
           els.camOff.className = "camoff" + (msg.video ? "" : " on");
           els.micChip.className = "chip" + (msg.mic ? "" : " on");
+          updateSelfPreview();
         }
       }
 
@@ -518,7 +790,7 @@
           "raw", enc.encode(password), "HKDF", false, ["deriveKey"]);
         return crypto.subtle.deriveKey(
           { name: "HKDF", hash: "SHA-256", salt: enc.encode(room), info: enc.encode("tabut-relay-v1") },
-          base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+          base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
       }
 
       function connect() {

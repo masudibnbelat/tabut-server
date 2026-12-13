@@ -12,8 +12,9 @@
 //! Protocol (shared with the app; see README "Share relay"):
 //! * `GET /relay/share?token=<app token>` — app clients. A token
 //!   that is present but invalid is rejected with 401 BEFORE the
-//!   upgrade. The browser viewer connects with NO token and may
-//!   only ever be a receive-only web viewer.
+//!   upgrade. The browser viewer connects with NO token; it
+//!   joins as a web viewer and may publish its own camera/mic
+//!   to the host like an app viewer (v1.5.14).
 //! * First text frame (within 10 s, else the socket closes):
 //!   host `{"type":"host","room_id":"...","password":"..."}`,
 //!   app viewer `{"type":"join",...}`, browser
@@ -23,7 +24,7 @@
 //!   check, then the allowed rule (host must own the session; an
 //!   app viewer must be the invited peer, or anyone except the
 //!   host for an open-link `"*"` session; a web viewer needs the
-//!   password only and can never publish).
+//!   password only).
 //! * Reply: `{"type":"ready","role":"host"|"viewer"|"web",
 //!   "kind":"screen"|"camera","host_username":"..."}` or
 //!   `{"type":"error","message":"..."}` and the socket closes.
@@ -48,8 +49,8 @@
 //!   `[kind u8: 1=video, 2=audio][seq u32 BE][nonce 12]
 //!   [AES-256-GCM ciphertext]`. The server prepends one
 //!   sender-role byte (`0`=host, `1`=viewer) and forwards: host
-//!   frames to every app viewer + web viewer, viewer frames to
-//!   the host only, web-viewer binary is dropped. Oversize
+//!   frames to every app viewer + web viewer, app/web viewer
+//!   frames to the host only (never to other viewers). Oversize
 //!   frames are dropped (video > 512 KiB, audio > 64 KiB).
 //! * E2E is client-side only: the key is HKDF-SHA256 over the
 //!   share password (salt = room id, info = "tabut-relay-v1").
@@ -651,11 +652,10 @@ async fn handle_text(
     match value.get("type").and_then(|v| v.as_str()) {
         Some("leave") => true,
         Some("media-state") => {
-            // Web viewers are receive-only; their state means
-            // nothing to anyone and is never forwarded.
-            if role == RelayRole::Web {
-                return false;
-            }
+            // Host state goes to every viewer; a viewer state
+            // (app or link/web) goes to the host only, so the
+            // host learns the link viewer's camera/mic toggles
+            // exactly like an app viewer's.
             let frame = json!({
                 "type": "peer-media",
                 "video": value.get("video").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -673,12 +673,11 @@ async fn handle_text(
                             .chain(room.web_viewers.iter())
                             .map(|c| c.tx.clone())
                             .collect(),
-                        RelayRole::Viewer => room
+                        RelayRole::Viewer | RelayRole::Web => room
                             .host
                             .iter()
                             .map(|c| c.tx.clone())
                             .collect(),
-                        RelayRole::Web => Vec::new(),
                     },
                     None => Vec::new(),
                 }
@@ -693,10 +692,11 @@ async fn handle_text(
 }
 
 /// Forward one opaque binary frame with the sender-role byte
-/// prepended. Host -> all viewers + web; viewer -> host only;
-/// web -> dropped. Oversize / malformed frames are dropped.
+/// prepended. Host -> all viewers + web; app/web viewer ->
+/// host only (other viewers never receive viewer frames).
+/// Oversize / malformed frames are dropped.
 async fn forward_binary(state: &AppState, room_id: &str, role: RelayRole, data: Vec<u8>) {
-    if role == RelayRole::Web || data.len() < MIN_FRAME {
+    if data.len() < MIN_FRAME {
         return;
     }
     let within_cap = match data[0] {
@@ -723,12 +723,11 @@ async fn forward_binary(state: &AppState, room_id: &str, role: RelayRole, data: 
                     .chain(room.web_viewers.iter())
                     .map(|c| (c.tx.clone(), c.video.clone()))
                     .collect(),
-                RelayRole::Viewer => room
+                RelayRole::Viewer | RelayRole::Web => room
                     .host
                     .iter()
                     .map(|c| (c.tx.clone(), c.video.clone()))
                     .collect(),
-                RelayRole::Web => Vec::new(),
             },
             None => Vec::new(),
         }
@@ -820,6 +819,16 @@ async fn on_disconnect(
                     room.web_viewers.retain(|c| c.conn_id != conn_id);
                     if room.web_viewers.len() != before {
                         if let Some(host) = &room.host {
+                            // A link viewer may have been
+                            // publishing camera/mic: tell the
+                            // host it stopped, like peer-left.
+                            sends.push((
+                                host.tx.clone(),
+                                RelayOut::Text(
+                                    json!({ "type": "peer-media", "video": false, "mic": false, "username": username })
+                                        .to_string(),
+                                ),
+                            ));
                             sends.push((host.tx.clone(), RelayOut::Text(room.viewers_frame())));
                         }
                     }
